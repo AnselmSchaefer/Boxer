@@ -1,0 +1,36 @@
+[package]
+name = "boxer-server"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+license = "MIT"
+description = "Laravel for Rust app that serves the Boxer page and runs Cypher on a relate database"
+
+[lib]
+# Laravel's skeleton names the library `app`; main.rs calls `app::configure().run()`.
+name = "app"
+path = "src/lib.rs"
+
+[[bin]]
+name = "boxer-server"
+path = "src/main.rs"
+
+[dependencies]
+base64 = "0.22"
+boxer-layout = { path = "../layout" }
+# Laravel for Rust (beta). No default features: no Inertia, no MiniJinja views, no SQL database.
+# The page is static (public/ → ../web) and the only store is relate.
+laravel-rust = { version = "0.5", default-features = false }
+# Pinned: the commit this prototype was built and measured against (relate 1.7.1).
+# No Parquet: what is written is kept in relate's write-ahead log and replayed on start.
+relate = { git = "https://github.com/relatedb/relate", rev = "a3cda260e932153affc50b5fc972b69898ea0e3b", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tracing = "0.1"
+# Compressed answers (src/app.rs). flate2 is named only to pick its fast implementation for gzip.
+tower-http = { version = "0.7", default-features = false, features = ["compression-gzip", "compression-zstd"] }
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+
+[profile.release]
+opt-level = 3
+debug = "line-tables-only"

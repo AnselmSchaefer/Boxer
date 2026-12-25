@@ -1,0 +1,6 @@
+target/
+/web/*.wasm
+/scripts/.firefox-profile*
+/bench-*.json
+/server/.env
+/server/storage/

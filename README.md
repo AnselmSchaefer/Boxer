@@ -1,0 +1,248 @@
+# Boxer
+
+A small graph database with a console in the browser, written in Rust from the store to the
+pixels. Write Cypher, press Ctrl+Enter, and the answer comes back as a graph you can explore, a
+table, or a query plan.
+
+- **Server** (`server/`): a [Laravel for Rust](https://laravel.com/rust) application (crate
+  `laravel-rust` 0.5, beta) that embeds [relate](https://github.com/relatedb/relate), an openCypher
+  graph database, pinned at `a3cda260` (1.7.1).
+- **Console** (`app/` → `web/boxer.wasm`): a native Wasm component in Firefox components-v4, without
+  JavaScript glue, built on [Tender](https://github.com/AnselmSchaefer/tender) (Polder + Tenon)
+  with a columnar graph store, grid hit testing, and a CPU software renderer.
+
+```bash
+npm start      # build, serve on http://127.0.0.1:8096, open Firefox components-v4
+npm run serve  # only the server (after a build)
+npm test       # unit tests, HTTP tests, build, and the page in headless Firefox
+npm run bench:force   # million-node force-directed layout through the server on loopback
+npm run bench  # Run → visible, up to 100,000 nodes; --sample 100000 --rounds 10 --json out.json
+```
+
+The first start opens an empty database and offers an example to create. To look around in a
+sample network of people, companies, projects and cities instead, give it a database of its own:
+
+```bash
+BOXER_DB=storage/sample BOXER_SAMPLE=100000 npm start
+```
+
+To add such a network to a database that is open already, next to what is in it:
+
+```bash
+npm run sample             # 100,000 nodes into the Boxer on port 8096; `-- 5000` for fewer
+```
+
+Sample nodes have an `id` property. If yours do not, this takes the sample out again:
+`MATCH (n) WHERE n.id IS NOT NULL DETACH DELETE n`.
+
+Needs a Firefox `components-v4` build (`~/Projects/firefox-components-v4` or `FIREFOX=…`), the
+`wasm32-unknown-unknown` target, `wasm-tools` 1.262, Node.js, and Rust 1.99. The first build takes
+a few minutes. Other browsers cannot show the console yet, but they and any other client can use
+the HTTP API.
+
+![The console with a sample network](docs/console.png)
+
+## The console
+
+**Editor**
+- Any Cypher relate supports, reads and writes, several statements separated by `;`. The last one's
+  result is shown. `$name` parameters come from the JSON field below the editor.
+- Ctrl+Enter (or ⌘+Enter) runs, *Stop* ends a running statement. One statement runs at a time.
+- Cypher is coloured. Labels, relationship types, properties, keywords and functions are offered
+  while typing: Tab takes the marked one, ↑ and ↓ mark another, Esc closes the list.
+- Ctrl+↑ and Ctrl+↓ step through the last 50 statements. In the sidebar, a click on one only fills
+  the editor, since it may be a write.
+
+**Graph**
+- Every node, relationship and path in the result. *Show links between result nodes* adds
+  relationships between them that the query did not return.
+- Each label has a colour. A node with several labels gets that of its rarest. Captions come from
+  `name`, `title`, `caption`, `label` or `id`; where there is no room for all, the best connected
+  nodes get theirs. In the legend, click a colour to change it, a label to choose its caption, or
+  *hide*. Colours and captions are kept in the browser.
+- Arrowheads show directions. Several relationships between two nodes fan out as curves, and one
+  from a node to itself is a loop.
+- Click a node for its properties and for how many relationships it has in the database. From there
+  load all neighbours, or only one type. Double-click loads all, up to 200 at a time.
+- Click a relationship for its properties and its two ends.
+- Drag a node to pin it (it gets a white dot), *Unpin* frees it. *Take out* removes a node from the
+  picture only, never from the database.
+- *Find a node* searches labels and property values; Enter goes to the next match.
+- Boxer always uses the force-directed layout (radial tree start, Barnes–Hut repulsion, springs,
+  and gravity). Results up to 20,000 nodes (40,000 links) animate live in the browser; *Pause
+  layout* stops the simulation. Larger results compute the same force-directed layout in parallel
+  on the server inside `/api/cypher` and arrive settled on the first frame.
+- On large graphs dragging moves and pins just that node. *Rearrange* frees pins and recomputes
+  the force-directed layout (on the server for large graphs). *Zoom: crisp / Zoom: fast* toggles
+  between redrawing sharply on every wheel tick and previewing via CSS `transform` while
+  scrolling (remembered in the browser).
+- Keys, with the graph focused: arrows, `+`, `-`, `0` to fit, Enter to load neighbours, Delete to
+  take a node out, Esc.
+
+**Table and plan**
+- A result without nodes opens as a table. Click a column to sort it, or a node to see it in the
+  graph. `EXPLAIN` and `PROFILE` open the plan.
+
+**Save as** PNG (what is on screen), CSV (the table) or JSON (the graph), up to 8 MB.
+
+**Limits per statement**: 2,000,000 rows read, 1,000 rows in the table, 1,000,000 nodes drawn
+(4,000,000 relationships), 30 seconds, 2 GB of additional memory. The console says when one was
+reached. Above 20,000 nodes (or 40,000 relationships), the console requests a compact columnar
+payload (`compact: true`) and fetches properties on demand when zooming in, searching, or clicking
+a node or relationship.
+
+## Settings
+
+Environment variables, or lines in `server/.env` (created from `.env.example`):
+
+| Setting | Default | |
+| :--- | :--- | :--- |
+| `BOXER_DB` | `storage/graph` | directory of the database, relative to `server/`; `:memory:` keeps nothing |
+| `BOXER_SAMPLE` | `0` | fill an *empty* database with about this many sample nodes |
+| `BOXER_READ_ONLY` | `false` | refuse statements that change anything |
+| `BOXER_QUERY_TIMEOUT` | `30` | seconds before a statement is stopped |
+| `BOXER_QUERY_MEMORY` | `2048` | megabytes a statement may add to the server's memory before it is stopped; `0` for no limit (Linux only) |
+| `SERVER_HOST`, `SERVER_PORT` | `127.0.0.1`, `8096` | port 0 picks a free one |
+
+The graph is held in memory and every write goes to a log in `BOXER_DB`, which is replayed at the
+next start. Written nodes survived a `kill -9` of the server in a test with 100,000 of them;
+opening that database again took 2.7 s and it used 46 MB on disk. Power failure was not tested.
+
+A statement that is stopped, by the user, a limit or a closed page, leaves nothing behind. Statements
+that ran before it in the same request stay applied, and the error says so. The memory limit matters:
+without it, `MATCH (a:Person), (b:Person), (c:Person) WHERE a.name + b.name = c.name RETURN count(*)`
+on 100,000 nodes filled 8.7 GB within its 30 seconds and drove the machine into swap. With it, that
+statement ends after 3.6 s. It is checked every 25 ms, so a statement can overshoot it a little.
+
+**There is no login.** Whoever can reach the port can read and change the database, so leave
+`SERVER_HOST` on `127.0.0.1`. The server refuses requests that come from other websites open in the
+same browser (`same_origin` in `server/src/http/middleware.rs`).
+
+## HTTP API
+
+```bash
+curl -s localhost:8096/api/cypher -H 'content-type: application/json' \
+  -d '{"query": "MATCH (p:Person) WHERE p.name = $name RETURN p", "params": {"name": "Ada"}}'
+```
+
+`POST /api/cypher` takes `query`, `params`, `connect` (also return links between the result's
+nodes) and optional `compact` (use base64 columnar topology above 20,000 nodes / 40,000
+relationships, omitting inline properties) and answers with `columns`, `rows` (as text),
+`rowCount`, `stats` (what was written), `plan`, `notes` and `graph: {nodes: [{id, labels, props}],
+rels: [{id, type, start, end, props}]}` (plus `compact` when requested and above the threshold). A
+statement that fails gives status 400 and `{"error": "…"}`. `GET /api/schema` lists labels and
+types with counts, indexes and constraints.
+
+Answers are compressed with zstd or gzip for clients that send `Accept-Encoding`, as browsers do; with
+curl, add `--compressed`.
+
+A request may carry a name, `"run": "my-query"`. `POST /api/stop {"run": "my-query"}` then stops it,
+and so does closing its connection. `cellNodes` holds the node id behind each table cell.
+
+`POST /api/layout` accepts `nodes` and `edges`. The latter is a base64 string of consecutive
+source and target pairs, each index an unsigned little-endian 32-bit integer in node order.
+It returns two arrays `[x, y]` in the same order. Only topology is uploaded. The calculation
+runs independently of the database on a blocking worker, with up to two concurrent jobs.
+The endpoint supports up to one million nodes and four million links. Invalid inputs return
+400, excess concurrency returns 429 and disconnecting cancels work between steps. This
+requires the updated server as well as the rebuilt browser component.
+
+## Results
+
+### One million positions
+
+Run `npm run bench:force` with the prerequisites above. Boxer uses the same force-directed
+layout ([layout](layout/src/lib.rs)) at every graph size—animated in Wasm for small graphs and
+computed in parallel across CPU cores on the server for large graphs (>20,000 nodes or >40,000
+links), returning packed `f32` coordinates directly in the compact `/api/cypher` payload (and via
+`/api/layout` for *Rearrange*). The hybrid grid preview was removed because the accelerated
+force-directed layout produces far better visual quality at comparable speed.
+
+On an i5-11400H with Rust 1.99.1, one [force benchmark](scripts/bench-force.mjs) for 1,000,000
+nodes and 2,635,512 links took **10.24 s** (down from 85.22 s), including local upload, 100 full
+force-directed steps, response, and decoding in Node. Native 100-step compute alone took **8.82 s**
+at 1,000,000 nodes (locality ratio `0.1464`) and **0.76 s** at 100,000 nodes. The console supports
+up to 1,000,000 drawn nodes and 4,000,000 links via compact columnar transfer (`compact: true`).
+
+### Earlier console measurements (100,000 nodes)
+
+`npm run bench -- --json bench-100k.json` on 2026-12-25: an in-memory sample of 100,000 nodes and
+263,308 relationships, headless Firefox with the frame rate uncapped, an 814 × 395 picture,
+i5-11400H, 1-minute load average 2 to 3. Ten runs per statement after a warm-up; medians in ms.
+
+| | friends of friends | aggregate over 21,292 links | 1,000 nodes | 10,000 nodes | 100,000 nodes |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| **Run → visible** | **12** | **11** | **57** | **116** | **1,628** |
+| p90 | 14 | 13 | 63 | 124 | 1,691 |
+| the statement in relate | 0.4 | 0.6 | 2.0 | 13 | 151 |
+| links between the nodes | 0.3 | – | 4.0 | 33 | 875 |
+| JSON on the server | 0.0 | 0.0 | 0.6 | 2.2 | 69 |
+| transfer | 3.1 | 2.5 | 2.4 | 5.6 | 153 |
+| decode in Wasm | 0.1 | 0.1 | 0.9 | 5.7 | 139 |
+| table | 0.2 | 1.0 | 10 | 11 | 11 |
+| graph + first layout steps | 1.4 | 3.0 | 32 | 37 | 125 |
+| draw | 2.6 | 1.7 | 1.6 | 3.7 | 39 |
+| layout at rest, afterwards | 0.0 s | – | 0.0 s | 0.7 s | 10 s |
+| pictures per second until then | – | – | – | 54 | 9 |
+| zoom / select / hide a label | 2 / 6 / 4 | – | 2 / 6 / 4 | 4 / 7 / 7 | 41 / 50 / 44 |
+| answer | 8 nodes, 2 KB | 100 rows, 3 KB | 500 links, 196 KB | 4,000 links, 1.2 MB | 263,308 links, 28 MB |
+
+- The query itself is a small part of the time. For everything at once, finding the links between
+  100,000 nodes costs most; without *show links* that step falls away.
+- The earlier force layout used at most 30 ms (`FIRST_MS`) or one step before drawing. At
+  100,000 nodes it then settled at 9 pictures per second. Only smaller graphs still animate.
+- The rows do not add up exactly to the first one: they are medians of their own, and the wait for
+  the browser's next frame is not listed. At 60 Hz that wait can be up to 16.7 ms. A larger or
+  sharper screen makes drawing slower.
+- This table was measured before answers were compressed. On one computer compression changes little:
+  2,507 ms with gzip and 2,435 ms without for 100,000 nodes, measured one after the other.
+
+### Earlier remote measurements
+
+The same sample through a proxy that adds a 100 ms round trip and limits the line to 100 Mbit/s,
+about what another continent is like. It does not imitate lost packets or TCP's slow start, so real
+connections are somewhat slower. Medians of five runs, Run → visible, on a busier machine than above:
+
+| | 1,000 nodes | 10,000 nodes | 100,000 nodes |
+| :--- | ---: | ---: | ---: |
+| uncompressed | 193 ms, 201 KB | 376 ms, 1.2 MB | 4,570 ms, 29 MB |
+| gzip | 180 ms, 33 KB | 296 ms, 150 KB | 2,625 ms, 4.0 MB |
+| zstd | 188 ms, 29 KB | 296 ms, 103 KB | 2,718 ms, 3.5 MB |
+
+Transfer is 0.4 s of the last column with compression and 2.4 s without. Firefox accepts only gzip
+from a remote server over plain HTTP; zstd needs HTTPS (or `localhost`).
+
+## Layout
+
+| Path | What |
+| :--- | :--- |
+| `server/src/cypher.rs` | runs statements, collects the graph in a result, writes the JSON |
+| `server/src/graph.rs` | the relate database as a Laravel service, one connection per thread; settings |
+| `server/src/sample.rs` | the seeded sample network |
+| `server/src/{app,routes}.rs`, `http/` | Laravel wiring, compression, handlers, `isolate` and `same_origin` |
+| `server/tests/http.rs` | the API through Laravel's whole pipeline |
+| `server/src/running.rs` | what is running now; stopping it by request, disconnect or memory |
+| `app/src/lib.rs`, `app.rs` | the page and its events; a statement's way from Run to the picture |
+| `app/src/scene.rs` | the picture: layout over time, captions, pointer and keys |
+| `app/src/panels.rs` | legend and styles, details, table, downloads, sidebar |
+| `app/src/{editor,syntax}.rs` | the editor; colours and completions |
+| `layout/src/` | shared Rust force-directed layout (parallel SIMD Barnes–Hut + CSR springs) |
+| `app/src/{graph,hit,render}.rs` | columnar graph, hit testing, software renderer |
+| `app/src/{host,wire}.rs`, `wit/` | the browser through `wasm:js`, and the server's JSON |
+| `scripts/` | build, start, smoke test and benchmark (Firefox over WebDriver BiDi) |
+
+## Known limits
+
+- One database per server, one user in mind. There is no `BEGIN`/`COMMIT` in relate's Cypher, so
+  each statement is its own transaction.
+- The database has to fit in memory.
+- Completion knows properties only from results the page has seen, and the editor does not check
+  a statement before it runs.
+- The console is built for mouse and keyboard; touch is not supported.
+- Laravel for Rust is in beta. Its `X-Content-Type-Options: nosniff` header has to be taken off
+  the `.wasm` file: the Fetch standard's nosniff rule only admits JavaScript for script loads, and
+  Firefox components-v4 applies it to Wasm modules too.
+
+## License
+
+MIT — see [LICENSE](LICENSE).

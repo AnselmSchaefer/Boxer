@@ -1,0 +1,25 @@
+[package]
+name = "boxer"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+base64 = "0.22"
+boxer-layout = { path = "../layout" }
+# Must match wasm-tools 1.262.x.
+wit-bindgen = { version = "=0.63.0", default-features = false, features = ["macros", "realloc"] }
+polder-runtime = { git = "https://github.com/AnselmSchaefer/tender.git", rev = "48cb111747a3f972342654a21feaeefe6cb09e71" }
+polder-macros = { git = "https://github.com/AnselmSchaefer/tender.git", rev = "48cb111747a3f972342654a21feaeefe6cb09e71" }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+
+[profile.release]
+opt-level = 3
+lto = true
+panic = "abort"
+codegen-units = 1
+strip = true

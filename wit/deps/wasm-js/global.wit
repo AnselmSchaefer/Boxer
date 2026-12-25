@@ -1,0 +1,243 @@
+// Based on Tender's `tenon/wit/deps/wasm-js/global.wit` with these additions:
+//   - wheel events (`wheel-event`, `wheel-listener`, `element.add-wheel-listener`);
+//   - `xml-http-request`, so the component can fetch query results from the relate server itself;
+//   - keyboard events (`keyboard-event`, `key-listener`, `element.add-key-listener`), `<textarea>`
+//     (`html-text-area-element`, reached through `document.getElementById`), canvas text
+//     (`fill-text`, `font`, ...) for node captions, and the window's size changes and pixel ratio.
+package wasm:js;
+
+/// Host callback handles synthesized by SpiderMonkey (`wasm:js/callbacks` builtin).
+/// Each resource matches a top-level exported resource of the same name in the component,
+/// constructed from a Rust closure pointer (`u64`) and wrapped into a real JS Function.
+interface callbacks {
+  resource frame-callback {
+    constructor(closure-ptr: u64);
+  }
+  resource event-listener {
+    constructor(closure-ptr: u64);
+  }
+  resource mouse-listener {
+    constructor(closure-ptr: u64);
+  }
+  /// Boxer addition (not in Tenon).
+  resource wheel-listener {
+    constructor(closure-ptr: u64);
+  }
+  /// Boxer addition (not in Tenon).
+  resource key-listener {
+    constructor(closure-ptr: u64);
+  }
+}
+
+/// The browser's `globalThis`, as far as our components use it.
+///
+/// The engine resolves this interface itself (the "js/global" builtin): no imports object, no glue.
+/// A declaration here is a promise about what JS has, so adding a Web API means adding a line:
+///   - `kebab-case` functions become `camelCase`, resources become `PascalCase` classes
+///   - `x: get() -> T` / `x: set(v: T)` are the real getter/setter, looked up on the prototype chain
+///   - `@external-id("...")` gives the exact JS name, for acronyms (HTML...) and second signatures
+///   - a resource coming from JS is checked with a fast prototype-chain brand check; the wrong class traps
+/// WIT has no inheritance; `wasm:js/cast` handles downcasts (e.g. `element` -> `html-input-element`).
+interface global {
+  use callbacks.{frame-callback, event-listener, mouse-listener, wheel-listener, key-listener};
+
+  // Not called `document`: the getter below already has that name, and names must be unique.
+  @external-id("HTMLDocument")
+  resource html-document {
+    title: get() -> string;
+    title: set(value: string);
+    body: get() -> option<element>;
+    create-element: func(local-name: string) -> element;
+    @external-id("createElementNS")
+    create-element-ns: func(namespace-uri: string, qualified-name: string) -> element;
+    query-selector: func(selectors: string) -> option<element>;
+    add-event-listener: func(%type: string, listener: borrow<event-listener>);
+    /// Boxer addition: the `<textarea>` with this id. The return type is the downcast (its brand
+    /// check traps if the element is not a textarea), so no `wasm:js/cast` builtin is needed.
+    @external-id("getElementById")
+    text-area-by-id: func(element-id: string) -> option<html-text-area-element>;
+  }
+
+  resource element {
+    text-content: get() -> string;
+    text-content: set(value: string);
+    class-name: get() -> string;
+    class-name: set(value: string);
+    append: func(child: borrow<element>);
+    remove: func();
+    replace-children: func();
+    closest: func(selectors: string) -> option<element>;
+    get-attribute: func(name: string) -> option<string>;
+    set-attribute: func(name: string, value: string);
+    get-bounding-client-rect: func() -> dom-rect;
+    add-event-listener: func(%type: string, listener: borrow<event-listener>);
+    @external-id("addEventListener")
+    add-mouse-listener: func(%type: string, listener: borrow<mouse-listener>);
+    /// Boxer addition (not in Tenon).
+    @external-id("addEventListener")
+    add-wheel-listener: func(%type: string, listener: borrow<wheel-listener>);
+    /// Boxer addition (not in Tenon).
+    @external-id("addEventListener")
+    add-key-listener: func(%type: string, listener: borrow<key-listener>);
+  }
+
+  /// Boxer addition (not in Tenon): the query editor.
+  @external-id("HTMLTextAreaElement")
+  resource html-text-area-element {
+    value: get() -> string;
+    value: set(value: string);
+    selection-start: get() -> u32;
+    selection-end: get() -> u32;
+    set-selection-range: func(start: u32, end: u32);
+    scroll-top: get() -> f64;
+    scroll-left: get() -> f64;
+    focus: func();
+  }
+
+  /// Boxer addition (not in Tenon).
+  resource keyboard-event {
+    key: get() -> string;
+    ctrl-key: get() -> bool;
+    meta-key: get() -> bool;
+    shift-key: get() -> bool;
+    prevent-default: func();
+  }
+
+  @external-id("DOMRect")
+  resource dom-rect {
+    left: get() -> f64;
+    top: get() -> f64;
+    width: get() -> f64;
+    height: get() -> f64;
+  }
+
+  @external-id("HTMLInputElement")
+  resource html-input-element {
+    value: get() -> string;
+    value: set(value: string);
+    checked: get() -> bool;
+    checked: set(value: bool);
+    focus: func();
+    add-event-listener: func(%type: string, listener: borrow<event-listener>);
+  }
+
+  @external-id("HTMLCanvasElement")
+  resource html-canvas-element {
+    /// Declared for "2d" only: the return type promises a CanvasRenderingContext2D.
+    get-context: func(context-id: string) -> option<canvas-rendering-context2d>;
+    /// Boxer addition: the picture as a PNG `data:` URL, to download.
+    @external-id("toDataURL")
+    to-data-url: func() -> string;
+  }
+
+  @external-id("CanvasRenderingContext2D")
+  resource canvas-rendering-context2d {
+    put-image-data: func(image-data: borrow<image-data>, dx: f64, dy: f64);
+    /// Boxer addition: node captions over the software-rendered frame.
+    font: get() -> string;
+    font: set(value: string);
+    fill-style: get() -> string;
+    fill-style: set(value: string);
+    stroke-style: get() -> string;
+    stroke-style: set(value: string);
+    line-width: get() -> f64;
+    line-width: set(value: f64);
+    text-align: get() -> string;
+    text-align: set(value: string);
+    fill-text: func(text: string, x: f64, y: f64);
+    stroke-text: func(text: string, x: f64, y: f64);
+  }
+
+  /// Pixels for put-image-data. It shares the array it is made from (no copy).
+  @external-id("ImageData")
+  resource image-data {
+    constructor(data: borrow<uint8-clamped-array>, sw: u32, sh: u32);
+  }
+
+  @external-id("Uint8ClampedArray")
+  resource uint8-clamped-array {
+    constructor(length: u32);
+    /// TypedArray.prototype.set: copies the bytes in (a list<u8> arrives as one Uint8Array).
+    @external-id("set")
+    copy-from: func(source: list<u8>);
+  }
+
+  resource event {
+    %type: get() -> string;
+    target: get() -> option<element>;
+    prevent-default: func();
+  }
+
+  resource mouse-event {
+    %type: get() -> string;
+    client-x: get() -> f64;
+    client-y: get() -> f64;
+    buttons: get() -> u32;
+    shift-key: get() -> bool;
+    prevent-default: func();
+  }
+
+  /// Boxer addition (not in Tenon). Its own resource because accessors are looked up on
+  /// the declared class's prototype: `deltaY` lives on WheelEvent.prototype, not MouseEvent's.
+  @external-id("WheelEvent")
+  resource wheel-event {
+    client-x: get() -> f64;
+    client-y: get() -> f64;
+    delta-y: get() -> f64;
+    prevent-default: func();
+  }
+
+  /// Boxer addition (not in Tenon). Asynchronous XMLHttpRequest: `send` returns at
+  /// once and the existing `event-listener` callback receives `load` or `error` (ProgressEvent
+  /// passes the `event` brand check: Event.prototype is on its prototype chain). The response is
+  /// read as text, one JS string copied into Wasm memory as UTF-8.
+  @external-id("XMLHttpRequest")
+  resource xml-http-request {
+    constructor();
+    open: func(method: string, url: string);
+    abort: func();
+    send: func();
+    status: get() -> u32;
+    response-text: get() -> string;
+    get-response-header: func(name: string) -> option<string>;
+    add-event-listener: func(%type: string, listener: borrow<event-listener>);
+    /// Boxer addition: POST bodies for the Cypher console.
+    set-request-header: func(name: string, value: string);
+    @external-id("send")
+    send-body: func(body: string);
+  }
+
+  // Not called `performance`: the getter below already has that name, and names must be unique.
+  @external-id("Performance")
+  resource perf-api {
+    now: func() -> f64;
+  }
+
+  resource storage {
+    get-item: func(key: string) -> option<string>;
+    set-item: func(key: string, value: string);
+  }
+
+  request-animation-frame: func(callback: borrow<frame-callback>) -> u32;
+
+  /// Boxer additions: `globalThis.addEventListener("resize", ...)` and the screen's pixel ratio.
+  add-event-listener: func(%type: string, listener: borrow<event-listener>);
+  device-pixel-ratio: get() -> f64;
+
+  document: get() -> html-document;
+  local-storage: get() -> storage;
+  performance: get() -> perf-api;
+}
+
+/// Native C++ host-resource downcasts (`wasm:js/cast` builtin, zero JS calls).
+/// Import with `@external-id("wasm:js/cast")`.
+interface cast {
+  use global.{element, html-input-element, html-canvas-element};
+  to-input: func(el: borrow<element>) -> html-input-element;
+  to-canvas: func(el: borrow<element>) -> html-canvas-element;
+}
+
+/// Browser `globalThis.console`. Import with `@external-id("wasm:js/global/console")`.
+interface console {
+  log: func(msg: string);
+}

@@ -1,0 +1,44 @@
+package boxer:app;
+
+/// Guest callback resources for `wasm:js/callbacks`; hoisted to top-level exports by
+/// `scripts/hoist-callbacks.mjs` (it matches any `*-callbacks` interface).
+interface app-callbacks {
+  use wasm:js/global.{event, mouse-event, wheel-event, keyboard-event};
+
+  resource event-listener {
+    constructor(closure-ptr: u64);
+    call: func(event: borrow<event>);
+  }
+  resource mouse-listener {
+    constructor(closure-ptr: u64);
+    call: func(event: borrow<mouse-event>);
+  }
+  resource wheel-listener {
+    constructor(closure-ptr: u64);
+    call: func(event: borrow<wheel-event>);
+  }
+  resource key-listener {
+    constructor(closure-ptr: u64);
+    call: func(event: borrow<keyboard-event>);
+  }
+  resource frame-callback {
+    constructor(closure-ptr: u64);
+    call: func(time: f64);
+  }
+}
+
+/// Native Firefox `components-v4`: the page imports the .wasm as an ES module, the browser calls
+/// `init`, and everything after that (DOM, pointer, wheel, frames, pixels) is Rust through `wasm:js/*`.
+world app {
+  import wasm:js/global;
+  @external-id("wasm:js/global/console")
+  import wasm:js/console;
+  @external-id("wasm:js/callbacks")
+  import wasm:js/callbacks;
+  @external-id("wasm:js/cast")
+  import wasm:js/cast;
+
+  @external-id("wasm:js/init")
+  export init: func();
+  export app-callbacks;
+}

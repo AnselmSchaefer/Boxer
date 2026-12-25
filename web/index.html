@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Boxer</title>
+<link rel="stylesheet" href="style.css">
+<body>
+<!-- Firefox components-v4 needs this before ESM Wasm imports (Bug 2104288). -->
+<script>void WebAssembly;</script>
+<script type="module">
+  // The whole app is the component: importing it runs its `init` (wasm:js/init), which builds the UI.
+  if (typeof WebAssembly.Component !== "function") {
+    document.body.innerHTML = "<main><h1>Boxer</h1><p>This page needs Firefox components-v4 " +
+      "(native Wasm components). Run <code>npm start</code>.</p></main>";
+  } else {
+    await import("./boxer.wasm");
+  }
+</script>
+</body>

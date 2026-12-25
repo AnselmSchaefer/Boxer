@@ -1,0 +1,15 @@
+{
+  "name": "boxer",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "build": "./scripts/build.sh",
+    "start": "./scripts/build.sh && node scripts/start.mjs --open",
+    "serve": "node scripts/start.mjs",
+    "sample": "node scripts/sample.mjs",
+    "test": "(cd layout && cargo test) && (cd app && cargo test --lib) && (cd server && cargo test --release) && ./scripts/build.sh && node scripts/test.mjs",
+    "bench:force": "./scripts/build.sh && node scripts/bench-force.mjs",
+    "bench": "./scripts/build.sh && node scripts/bench.mjs"
+  }
+}
