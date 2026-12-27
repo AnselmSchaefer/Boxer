@@ -97,6 +97,13 @@ async fn force_layout_uses_the_supplied_topology_only(app: Application) {
     answer.assert_ok();
     let mut sim = boxer_layout::Sim::force(2, &[0], &[1], None);
     while !sim.settled() { sim.step(); }
+    let packed = app.post("/api/layout").json(json!({
+        "nodes": 2, "edges": BASE64_STANDARD.encode(edge), "compact": true
+    })).await;
+    packed.assert_ok();
+    let expected: Vec<_> = (0..2).flat_map(|i| [sim.x[i] as f32, sim.y[i] as f32])
+        .flat_map(f32::to_le_bytes).collect();
+    assert_eq!(packed.json(), json!(BASE64_STANDARD.encode(expected)));
     assert_eq!(answer.json(), serde_json::from_str::<serde_json::Value>(&serde_json::to_string(&(sim.x, sim.y)).unwrap()).unwrap());
     ask(1, &edge).await.assert_bad_request();
     ask(2, &edge[..7]).await.assert_bad_request();

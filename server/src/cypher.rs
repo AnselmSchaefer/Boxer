@@ -415,7 +415,7 @@ fn encode_u32s(xs: impl Iterator<Item = u32>, len: usize) -> String {
     BASE64_STANDARD.encode(&bytes)
 }
 
-fn encode_f32_pairs(x: &[f64], y: &[f64]) -> String {
+pub(crate) fn encode_f32_pairs(x: &[f64], y: &[f64]) -> String {
     let mut bytes = Vec::with_capacity(x.len() * 8);
     for (&px, &py) in x.iter().zip(y) {
         bytes.extend_from_slice(&(px as f32).to_le_bytes());
@@ -435,6 +435,23 @@ pub fn run(
     compact: bool,
     limits: Limits,
     stopped: &dyn Fn() -> Option<String>,
+) -> Result<Answer, String> {
+    run_with_readers(c, text, params, connect, compact, limits, stopped, None)
+}
+
+type Readers<'a> = (&'a crate::graph::Graph, &'a crate::running::Ticket);
+
+/// As in the serial path, these are supplementary reads after the original
+/// statements commit. Only the server can supply extra connections to the same DB.
+pub(crate) fn run_with_readers(
+    c: &mut Connection,
+    text: &str,
+    params: &Map<String, Json>,
+    connect: bool,
+    compact: bool,
+    limits: Limits,
+    stopped: &dyn Fn() -> Option<String>,
+    readers: Option<Readers<'_>>,
 ) -> Result<Answer, String> {
     let statements = relate::split_executable_statements(text);
     let n = statements.len();
@@ -556,27 +573,58 @@ pub fn run(
             }
         }
         if connect && g.nodes.len() > 1 && !rels_full {
-            'chunks: for chunk in g.nodes.chunks(CONNECT_CHUNK) {
-                if stopped().is_some() {
-                    break;
-                }
-                let ids: Vec<i64> = chunk.iter().map(|n| n.id).collect();
-                match with_ids(
-                    c,
-                    "UNWIND $ids AS i MATCH (a)-[r]->(b) WHERE id(a) = i RETURN id(r), type(r), id(a), id(b)",
-                    ids,
-                ) {
-                    Ok(r) => {
-                        for row in &r.rows {
-                            if let [Value::Int(rid), Value::String(rtype), Value::Int(start), Value::Int(end)] = &row[..] {
-                                if !push_rel(*rid, rtype, *start, *end, &mut g.truncated) {
-                                    break 'chunks;
-                                }
-                            }
-                        }
-                    }
+            const LINKS: &str = "UNWIND $ids AS i MATCH (a)-[r]->(b) WHERE id(a) = i RETURN id(r), type(r), id(a), id(b)";
+            let mut accept = |result: relate::Result<QueryResult>| {
+                let r = match result {
+                    Ok(r) => r,
                     Err(e) => {
                         notes.push(format!("The relationships among the nodes could not be read: {e}"));
+                        return false;
+                    }
+                };
+                for row in &r.rows {
+                    if let [Value::Int(rid), Value::String(rtype), Value::Int(start), Value::Int(end)] = &row[..] {
+                        if !push_rel(*rid, rtype, *start, *end, &mut g.truncated) {
+                            return false;
+                        }
+                    }
+                }
+                true
+            };
+            let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).min(6);
+            let ids = |chunk: &[&relate::Node]| chunk.iter().map(|n| n.id).collect::<Vec<i64>>();
+            if let Some((graph, ticket)) = readers.filter(|_| workers > 1 && g.nodes.len() > CONNECT_CHUNK) {
+                // Bound the number of rows in flight. Join in input order because
+                // changing adjacency order changes the radial start and force sums.
+                const BATCH: usize = 12_500;
+                for wave in g.nodes.chunks(workers * BATCH) {
+                    if stopped().is_some() {
+                        break;
+                    }
+                    let more = std::thread::scope(|scope| {
+                        let jobs: Vec<_> = wave.chunks(BATCH).map(|chunk| {
+                            let ids = ids(chunk);
+                            scope.spawn(move || graph.with_connection(|reader| {
+                                ticket.track_reader(reader.cancel_handle());
+                                if ticket.stopped().is_some() {
+                                    return Ok(None);
+                                }
+                                with_ids(reader, LINKS, ids).map(Some)
+                            }))
+                        }).collect();
+                        jobs.into_iter().all(|job| match job.join().expect("link reader") {
+                            Ok(Some(r)) => accept(Ok(r)),
+                            Ok(None) => false,
+                            Err(e) => accept(Err(e)),
+                        })
+                    });
+                    if !more {
+                        break;
+                    }
+                }
+            } else {
+                for chunk in g.nodes.chunks(CONNECT_CHUNK) {
+                    if stopped().is_some() || !accept(with_ids(c, LINKS, ids(chunk))) {
                         break;
                     }
                 }
@@ -968,6 +1016,34 @@ mod tests {
         assert_eq!(BASE64_STANDARD.decode(compact["positions"].as_str().unwrap()).unwrap().len(), n * 8);
         let keys: Vec<&str> = compact["propKeys"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
         assert!(keys.contains(&"name") && keys.contains(&"age"), "{keys:?}");
+    }
+
+    #[test]
+    fn parallel_links_preserve_serial_column_order_and_positions() {
+        let graph = crate::graph::Graph::open(crate::graph::BoxerConfig {
+            db: ":memory:".into(),
+            sample: CONNECT_CHUNK + 1,
+            read_only: false,
+            query_timeout: 30,
+            query_memory: 0,
+        }).unwrap();
+        graph.with_ticket(None, |c, ticket| {
+            let query = "MATCH (n) RETURN n ORDER BY id(n) DESC";
+            let read = |c: &mut Connection, readers| {
+                let answer = run_with_readers(c, query, &Map::new(), true, true, Limits::default(), &|| None, readers).unwrap();
+                let mut json: Json = serde_json::from_str(&answer.json).unwrap();
+                assert!(json["notes"].as_array().unwrap().is_empty());
+                let columns = json["graph"]["compact"].take();
+                assert!(columns["rels"].as_u64().unwrap() > 0);
+                columns
+            };
+            let serial = read(c, None);
+            let parallel = read(c, Some((&graph, ticket)));
+            for key in ["relIds", "relType", "relTypes", "relEnds", "positions"] {
+                assert!(!serial[key].is_null() && serial[key] == parallel[key], "different {key}");
+            }
+            Ok(())
+        }).unwrap();
     }
 
     #[test]

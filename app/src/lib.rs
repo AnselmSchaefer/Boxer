@@ -141,7 +141,7 @@ fn boot() {
                             </div>
                             <div id="tools">
                                 <input id="find" type="search" placeholder="Find a node" aria-label="Find a node" node_ref={find} />
-                                <button id="zoom-mode" type="button" title="Switch between crisp redraw every wheel step and fast scaled preview while scrolling" node_ref={zoom_mode} on:click={move || { with_app(App::toggle_zoom_mode); }}>"Zoom: crisp"</button>
+                                <button id="zoom-mode" type="button" title="Crisp redraws nodes and their local links while scrolling, sampling crowded areas. Fast scales the previous frame. Both restore full detail after scrolling." node_ref={zoom_mode} on:click={move || { with_app(App::toggle_zoom_mode); }}>"Zoom: crisp"</button>
                                 <button id="fit" type="button" on:click={move || { with_app(|a| a.refit()); }}>"Fit"</button>
                                 <button id="rearrange" type="button" on:click={move || { with_app(|a| a.rearrange()); }}>"Rearrange"</button>
                                 <button id="pause" type="button" node_ref={pause} on:click={move || { with_app(|a| a.toggle_pause()); }}>"Pause layout"</button>

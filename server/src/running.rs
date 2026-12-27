@@ -34,7 +34,7 @@ impl Why {
 struct Entry {
     /// The name the client gave the request, to stop it by.
     name: Option<String>,
-    handle: CancelHandle,
+    handles: Vec<CancelHandle>,
     /// The process's memory when the statement started.
     base: u64,
     why: Option<Why>,
@@ -57,7 +57,7 @@ impl Shared {
         for (id, e) in self.entries().iter_mut() {
             if which(*id, e) {
                 e.why.get_or_insert(why);
-                e.handle.cancel();
+                e.handles.iter().for_each(CancelHandle::cancel);
                 n += 1;
             }
         }
@@ -89,7 +89,7 @@ impl Running {
     pub fn start(&self, name: Option<String>, handle: CancelHandle) -> Ticket {
         let id = self.0.next.fetch_add(1, Ordering::Relaxed);
         let base = memory().unwrap_or(0);
-        self.0.entries().insert(id, Entry { name, handle, base, why: None });
+        self.0.entries().insert(id, Entry { name, handles: vec![handle], base, why: None });
         self.0.started.notify_all();
         Ticket { shared: self.0.clone(), id }
     }
@@ -101,6 +101,14 @@ impl Running {
 }
 
 impl Ticket {
+    /// The scoped link readers use private connections which die with the worker.
+    /// Keep their stop handles under the original request and memory budget.
+    pub(crate) fn track_reader(&self, handle: CancelHandle) {
+        if let Some(entry) = self.shared.entries().get_mut(&self.id) {
+            entry.handles.push(handle);
+        }
+    }
+
     /// Why this request has to end, if it has to. relate does not remember a stop that arrives
     /// between two statements, so ask before each one.
     pub fn stopped(&self) -> Option<Why> {
@@ -123,7 +131,7 @@ fn watch(shared: Weak<Shared>, limit_mb: u64) {
             continue;
         }
         // A stop that came just before the statement began was lost on relate: say it again.
-        s.entries().values().filter(|e| e.why.is_some()).for_each(|e| e.handle.cancel());
+        s.entries().values().filter(|e| e.why.is_some()).for_each(|e| e.handles.iter().for_each(CancelHandle::cancel));
         if limit_mb > 0
             && let Some(now) = memory()
         {

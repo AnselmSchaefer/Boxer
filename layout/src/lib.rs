@@ -28,7 +28,7 @@ const LEAF: usize = 8;
 /// The golden angle: successive multiples never line up.
 const GOLDEN: f64 = 2.399_963_229_728_653;
 
-/// Interleaved position and velocity (16 bytes) so `pull_links` touches one cache line per endpoint.
+/// Interleaved position and velocity (16 bytes) updated together during integration.
 #[derive(Clone, Copy, Default)]
 struct Body {
     x: f32,
@@ -67,6 +67,9 @@ pub struct Sim {
     pub x: Vec<f64>,
     pub y: Vec<f64>,
     body: Vec<Body>,
+    /// x+vx and y+vy for spring endpoints. A random gather touches only half
+    /// as many bytes as Body and does not repeat the adds for every neighbour.
+    predicted: Vec<(f32, f32)>,
     /// Symmetric CSR directed half-edges for lock-free parallel `pull_links`.
     adj_off: Vec<u32>,
     adj_to: Vec<u32>,
@@ -87,6 +90,10 @@ pub struct Sim {
     sorted_x: Vec<f32>,
     sorted_y: Vec<f32>,
     forces: Vec<(f32, f32)>,
+    springs: Vec<(f32, f32)>,
+    rank: Vec<u32>,
+    #[cfg(not(target_arch = "wasm32"))]
+    subtrees: Vec<(Vec<Cell>, Vec<LeafBatch>)>,
 }
 
 impl Sim {
@@ -141,6 +148,7 @@ impl Sim {
         Sim {
             x,
             y,
+            predicted: body.iter().map(|b| (b.x, b.y)).collect(),
             body,
             adj_off,
             adj_to,
@@ -158,6 +166,10 @@ impl Sim {
             sorted_x: Vec::new(),
             sorted_y: Vec::new(),
             forces: Vec::new(),
+            springs: vec![(0., 0.); n],
+            rank: vec![0; n],
+            #[cfg(not(target_arch = "wasm32"))]
+            subtrees: (0..16).map(|_| (Vec::new(), Vec::new())).collect(),
         }
     }
 
@@ -169,6 +181,7 @@ impl Sim {
     pub fn hold(&mut self, node: usize, x: f64, y: f64) {
         if !self.body.is_empty() {
             self.held = Some(node);
+            self.predicted[node] = (x as f32, y as f32);
             self.alpha = self.alpha.max(0.3);
             self.body[node].x = x as f32;
             self.body[node].y = y as f32;
@@ -192,21 +205,48 @@ impl Sim {
         self.pull_links();
         self.repel();
         let a = (self.alpha * GRAVITY) as f32;
+        let force = -self.charge * self.alpha as f32;
         let friction = FRICTION as f32;
-        for i in 0..self.body.len() {
-            let b = &mut self.body[i];
-            if self.pinned[i] {
-                b.vx = 0.0;
-                b.vy = 0.0;
-                continue;
+        let (rank, forces, springs, pins) = (&self.rank, &self.forces, &self.springs, &self.pinned);
+        // Preserve the force addition order. Gather through the inverse Morton permutation
+        // so each worker writes contiguous, disjoint slices of all three output columns.
+        let integrate = |base: usize, bodies: &mut [Body], predicted: &mut [(f32, f32)], x: &mut [f64], y: &mut [f64]| {
+            for (j, b) in bodies.iter_mut().enumerate() {
+                let i = base + j;
+                if pins[i] {
+                    b.vx = 0.0;
+                    b.vy = 0.0;
+                    predicted[j] = (b.x, b.y);
+                    continue;
+                }
+                let (fx, fy) = forces[rank[i] as usize];
+                b.vx += springs[i].0;
+                b.vy += springs[i].1;
+                b.vx += fx * force;
+                b.vy += fy * force;
+                b.vx = (b.vx - b.x * a) * friction;
+                b.vy = (b.vy - b.y * a) * friction;
+                b.x += b.vx;
+                b.y += b.vy;
+                predicted[j] = (b.x + b.vx, b.y + b.vy);
+                x[j] = b.x as f64;
+                y[j] = b.y as f64;
             }
-            b.vx = (b.vx - b.x * a) * friction;
-            b.vy = (b.vy - b.y * a) * friction;
-            b.x += b.vx;
-            b.y += b.vy;
-            self.x[i] = b.x as f64;
-            self.y[i] = b.y as f64;
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.body.len() >= 100_000 {
+            let workers = std::thread::available_parallelism().map_or(1, |t| t.get()).min(8);
+            let len = self.body.len().div_ceil(workers);
+            std::thread::scope(|scope| {
+                let ranges = self.body.chunks_mut(len).zip(self.predicted.chunks_mut(len))
+                    .zip(self.x.chunks_mut(len)).zip(self.y.chunks_mut(len));
+                for (i, (((b, p), x), y)) in ranges.enumerate() {
+                    scope.spawn(move || integrate(i * len, b, p, x, y));
+                }
+            });
+            return;
         }
+        integrate(0, &mut self.body, &mut self.predicted, &mut self.x, &mut self.y);
     }
 
     fn pull_links(&mut self) {
@@ -216,8 +256,7 @@ impl Sim {
         }
         let alpha = self.alpha as f32;
         let dist = self.distance;
-        self.forces.resize(n, (0.0, 0.0));
-        let body = &self.body;
+        let predicted = &self.predicted;
         let adj_off = &self.adj_off;
         let adj_to = &self.adj_to;
         let adj_w = &self.adj_w;
@@ -232,22 +271,31 @@ impl Sim {
         let threads = 1usize;
 
         if threads > 1 {
-            let chunk = n.div_ceil(threads);
+            // Hubs can make equal node ranges wildly unequal in cost. Split by
+            // cumulative half-edge count plus one unit per node for empty rows.
             std::thread::scope(|scope| {
-                for (t, out) in self.forces.chunks_mut(chunk).enumerate() {
-                    let base = t * chunk;
-                    scope.spawn(move || {
-                        pull_links_range(body, adj_off, adj_to, adj_w, alpha, dist, base, out);
-                    });
+                let mut rest = self.springs.as_mut_slice();
+                let mut base = 0;
+                for t in 1..=threads {
+                    let target = (n + adj_to.len()) * t / threads;
+                    let mut lo = base;
+                    let mut hi = n;
+                    while lo < hi {
+                        let mid = (lo + hi) / 2;
+                        if mid + (adj_off[mid] as usize) < target {
+                            lo = mid + 1;
+                        } else {
+                            hi = mid;
+                        }
+                    }
+                    let (out, tail) = rest.split_at_mut(lo - base);
+                    rest = tail;
+                    scope.spawn(move || pull_links_range(predicted, adj_off, adj_to, adj_w, alpha, dist, base, out));
+                    base = lo;
                 }
             });
         } else {
-            pull_links_range(body, adj_off, adj_to, adj_w, alpha, dist, 0, &mut self.forces);
-        }
-
-        for (b, &(dvx, dvy)) in self.body.iter_mut().zip(&self.forces) {
-            b.vx += dvx;
-            b.vy += dvy;
+            pull_links_range(predicted, adj_off, adj_to, adj_w, alpha, dist, 0, &mut self.springs);
         }
     }
 
@@ -257,7 +305,6 @@ impl Sim {
         if n == 0 {
             return;
         }
-        let force = -self.charge * self.alpha as f32;
         self.forces.resize(n, (0.0, 0.0));
         let cells = &self.cells;
         let sx = &self.sorted_x;
@@ -277,6 +324,11 @@ impl Sim {
         #[cfg(target_arch = "wasm32")]
         let threads = 1usize;
 
+        let mut invert = || {
+            for (p, &(_, idx)) in self.order.iter().enumerate() {
+                self.rank[idx as usize] = p as u32;
+            }
+        };
         if threads > 1 {
             // Dynamic work-stealing over fine-grained disjoint leaf/force chunks (zero unsafe, deterministic).
             let chunks = (threads * 8).min(leaves.len().max(1));
@@ -345,8 +397,11 @@ impl Sim {
                         }
                     });
                 }
+                // Independent of the force output. Use the waiting thread.
+                invert();
             });
         } else {
+            invert();
             #[cfg(target_arch = "x86_64")]
             if use_avx2 {
                 // SAFETY: guarded by runtime `is_x86_feature_detected!("avx2" & "fma")`.
@@ -361,13 +416,6 @@ impl Sim {
                 repel_leaf_core(cells, sx, sy, *leaf, 0, forces);
             }
         }
-
-        for (p, &(_, idx)) in self.order.iter().enumerate() {
-            let (fx, fy) = self.forces[p];
-            let b = &mut self.body[idx as usize];
-            b.vx += fx * force;
-            b.vy += fy * force;
-        }
     }
 
     fn build_tree(&mut self) {
@@ -378,21 +426,56 @@ impl Sim {
             self.leaves.clear();
             return;
         }
-        let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
-        for b in &self.body {
-            x0 = x0.min(b.x);
-            y0 = y0.min(b.y);
-            x1 = x1.max(b.x);
-            y1 = y1.max(b.y);
-        }
+        let bounds = |slice: &[Body]| {
+            let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+            for b in slice {
+                x0 = x0.min(b.x);
+                y0 = y0.min(b.y);
+                x1 = x1.max(b.x);
+                y1 = y1.max(b.y);
+            }
+            (x0, y0, x1, y1)
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        let workers = if n >= 100_000 {
+            std::thread::available_parallelism().map_or(1, |t| t.get()).min(8)
+        } else {
+            1
+        };
+        #[cfg(target_arch = "wasm32")]
+        let workers = 1;
+        let chunk = n.div_ceil(workers);
+        let (x0, y0, x1, y1) = if workers > 1 {
+            std::thread::scope(|scope| {
+                let jobs: Vec<_> = self.body.chunks(chunk).map(|slice| scope.spawn(move || bounds(slice))).collect();
+                jobs.into_iter().map(|job| job.join().unwrap()).reduce(|a, b| {
+                    (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3))
+                }).unwrap()
+            })
+        } else {
+            bounds(&self.body)
+        };
         let size = (x1 - x0).max(y1 - y0).max(1e-6);
         let k = 65_535.0 / size;
-        self.order.clear();
-        self.order.extend(self.body.iter().enumerate().map(|(i, b)| {
-            let gx = ((b.x - x0) * k).clamp(0.0, 65_535.0) as u32;
-            let gy = ((b.y - y0) * k).clamp(0.0, 65_535.0) as u32;
-            (spread(gx) | spread(gy) << 1, i as u32)
-        }));
+        let body = &self.body;
+        let codes = |base: usize, order: &mut [(u32, u32)]| {
+            for (i, slot) in order.iter_mut().enumerate() {
+                let b = body[base + i];
+                let gx = ((b.x - x0) * k).clamp(0.0, 65_535.0) as u32;
+                let gy = ((b.y - y0) * k).clamp(0.0, 65_535.0) as u32;
+                *slot = (spread(gx) | spread(gy) << 1, (base + i) as u32);
+            }
+        };
+        self.order.resize(n, (0, 0));
+        if workers > 1 {
+            std::thread::scope(|scope| {
+                for (i, part) in self.order.chunks_mut(chunk).enumerate() {
+                    scope.spawn(move || codes(i * chunk, part));
+                }
+            });
+        } else {
+            codes(0, &mut self.order);
+        }
 
         #[cfg(not(target_arch = "wasm32"))]
         if n >= 16_384 && std::thread::available_parallelism().map_or(1, |t| t.get()) > 1 {
@@ -434,28 +517,21 @@ impl Sim {
                 buckets.push((off[b], off[b + 1], ord_b, tmp_b, sx_b, sy_b));
             }
 
-            let subtrees: Vec<(Vec<Cell>, Vec<LeafBatch>)> = std::thread::scope(|scope| {
-                let handles: Vec<_> = buckets
-                    .into_iter()
-                    .map(|(lo, hi, ord_b, tmp_b, sx_b, sy_b)| {
-                        scope.spawn(move || {
-                            if lo == hi {
-                                return (Vec::new(), Vec::new());
-                            }
-                            radix_sort_28(ord_b, tmp_b);
-                            for (j, &(_, idx)) in ord_b.iter().enumerate() {
-                                let b = body[idx as usize];
-                                sx_b[j] = b.x;
-                                sy_b[j] = b.y;
-                            }
-                            let mut cells = Vec::with_capacity((hi - lo) / 4 + 8);
-                            let mut leaves = Vec::with_capacity((hi - lo) / LEAF + 8);
-                            build_local(ord_b, sx_b, sy_b, lo, &mut cells, &mut leaves, 0, hi - lo, 2, size * 0.25);
-                            (cells, leaves)
-                        })
-                    })
-                    .collect();
-                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            std::thread::scope(|scope| {
+                for ((lo, hi, ord_b, tmp_b, sx_b, sy_b), (cells, leaves)) in buckets.into_iter().zip(&mut self.subtrees) {
+                    cells.clear();
+                    leaves.clear();
+                    if lo == hi { continue; }
+                    scope.spawn(move || {
+                        radix_sort_28(ord_b, tmp_b);
+                        for (j, &(_, idx)) in ord_b.iter().enumerate() {
+                            let b = body[idx as usize];
+                            sx_b[j] = b.x;
+                            sy_b[j] = b.y;
+                        }
+                        build_local(ord_b, sx_b, sy_b, lo, cells, leaves, 0, hi - lo, 2, size * 0.25);
+                    });
+                }
             });
 
             self.cells.clear();
@@ -471,7 +547,7 @@ impl Sim {
                 self.cells.push(Cell { x: 0.0, y: 0.0, mass: q0_len as f32, size: size * 0.5, next: 0, lo: 0, hi: 0 });
                 let (mut x1, mut y1) = (0.0f64, 0.0f64);
                 for q1 in 0..4 {
-                    let (ref sub_cells, ref sub_leaves) = subtrees[q0 * 4 + q1];
+                    let (ref sub_cells, ref sub_leaves) = self.subtrees[q0 * 4 + q1];
                     if sub_cells.is_empty() {
                         continue;
                     }
@@ -511,7 +587,7 @@ impl Sim {
 }
 
 fn pull_links_range(
-    body: &[Body],
+    predicted: &[(f32, f32)],
     adj_off: &[u32],
     adj_to: &[u32],
     adj_w: &[f32],
@@ -522,17 +598,15 @@ fn pull_links_range(
 ) {
     for (off_i, slot) in out.iter_mut().enumerate() {
         let i = base + off_i;
-        let bi = body[i];
-        let xi = bi.x + bi.vx;
-        let yi = bi.y + bi.vy;
+        let (xi, yi) = predicted[i];
         let (mut dvx, mut dvy) = (0.0f32, 0.0f32);
         let start = adj_off[i] as usize;
         let end = adj_off[i + 1] as usize;
         for e in start..end {
             let j = adj_to[e] as usize;
-            let bj = body[j];
-            let mut dx = bj.x + bj.vx - xi;
-            let dy = bj.y + bj.vy - yi;
+            let (xj, yj) = predicted[j];
+            let mut dx = xj - xi;
+            let dy = yj - yi;
             if dx == 0.0 && dy == 0.0 {
                 dx = if j > i { 1e-6 * (e as f32 + 1.0) } else { -1e-6 * (e as f32 + 1.0) };
             }
@@ -998,7 +1072,8 @@ mod tests {
                 fx += dx * w;
                 fy += dy * w;
             }
-            off += (fx - sim.body[i].vx as f64).hypot(fy - sim.body[i].vy as f64);
+            let (rx, ry) = sim.forces[sim.rank[i] as usize];
+            off += (fx + (rx * sim.charge) as f64).hypot(fy + (ry * sim.charge) as f64);
             total += fx.hypot(fy);
         }
         assert!(off / total < 0.05, "relative error {}", off / total);
@@ -1043,6 +1118,39 @@ mod tests {
         sim.step();
         sim.release();
         assert!(sim.pinned[0] && sim.x[0] == 11. && sim.y[0] == 23.);
+    }
+
+    #[test]
+    fn parallel_steps_preserve_pins_and_the_force_order() {
+        let n = 100_003;
+        let src: Vec<_> = (1..n as u32).collect();
+        let dst: Vec<_> = src.iter().map(|&i| i / 32).collect();
+        let mut sim = Sim::force(n, &src, &dst, None);
+        sim.hold(1, 11.25, 23.75);
+        sim.release();
+        for _ in 0..3 {
+            let before = sim.body.clone();
+            sim.step();
+            let mut springs = vec![(0., 0.); n];
+            let predicted: Vec<_> = before.iter().map(|b| (b.x + b.vx, b.y + b.vy)).collect();
+            pull_links_range(&predicted, &sim.adj_off, &sim.adj_to, &sim.adj_w, sim.alpha as f32, sim.distance, 0, &mut springs);
+            assert_eq!(sim.springs, springs);
+            for (p, &(_, node)) in sim.order.iter().enumerate() {
+                let i = node as usize;
+                assert_eq!(sim.rank[i] as usize, p);
+                if sim.pinned[i] {
+                    assert_eq!((sim.x[i], sim.y[i]), (11.25, 23.75));
+                    continue;
+                }
+                let b = before[i];
+                let a = (sim.alpha * GRAVITY) as f32;
+                let f = -sim.charge * sim.alpha as f32;
+                let vx = b.vx + springs[i].0 + sim.forces[p].0 * f;
+                let vy = b.vy + springs[i].1 + sim.forces[p].1 * f;
+                assert_eq!(sim.x[i], (b.x + (vx - b.x * a) * FRICTION as f32) as f64);
+                assert_eq!(sim.y[i], (b.y + (vy - b.y * a) * FRICTION as f32) as f64);
+            }
+        }
     }
 
     /// `N=100000 cargo test --release --lib layout_time -- --ignored --nocapture`

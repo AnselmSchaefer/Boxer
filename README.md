@@ -16,6 +16,7 @@ npm start      # build, serve on http://127.0.0.1:8096, open Firefox components-
 npm run serve  # only the server (after a build)
 npm test       # unit tests, HTTP tests, build, and the page in headless Firefox
 npm run bench:force   # million-node force-directed layout through the server on loopback
+npm run bench:zoom -- /path/to/sample-copy  # full query and wheel timings in Firefox
 npm run bench  # Run → visible, up to 100,000 nodes; --sample 100000 --rounds 10 --json out.json
 ```
 
@@ -74,8 +75,13 @@ the HTTP API.
   on the server inside `/api/cypher` and arrive settled on the first frame.
 - On large graphs dragging moves and pins just that node. *Rearrange* frees pins and recomputes
   the force-directed layout (on the server for large graphs). *Zoom: crisp / Zoom: fast* toggles
-  between redrawing sharply on every wheel tick and previewing via CSS `transform` while
-  scrolling (remembered in the browser).
+  between a fresh draw at the current scale and a scaled CSS preview on expensive frames.
+  On large graphs, crisp zoom redraws relationships attached to nodes in the current viewport,
+  including incoming links from outside the picture. Dense views use a stable local sample.
+  As the view narrows, all local links return once they fit the frame budget. The selected
+  relationship or the selected node's links stay visible. Captions and arrows return with
+  the full drawing after 140 ms of idle time plus the cost of one draw. Firefox remembers
+  the mode.
 - Keys, with the graph focused: arrows, `+`, `-`, `0` to fit, Enter to load neighbours, Delete to
   take a node out, Esc.
 
@@ -141,7 +147,9 @@ and so does closing its connection. `cellNodes` holds the node id behind each ta
 
 `POST /api/layout` accepts `nodes` and `edges`. The latter is a base64 string of consecutive
 source and target pairs, each index an unsigned little-endian 32-bit integer in node order.
-It returns two arrays `[x, y]` in the same order. Only topology is uploaded. The calculation
+By default it returns two arrays `[x, y]` in the same order. With `"compact": true` it returns
+a JSON string containing base64 little-endian `(f32, f32)` pairs, one per node. The console uses
+this option for *Rearrange*. Only topology is uploaded. The calculation
 runs independently of the database on a blocking worker, with up to two concurrent jobs.
 The endpoint supports up to one million nodes and four million links. Invalid inputs return
 400, excess concurrency returns 429 and disconnecting cancels work between steps. This
@@ -151,18 +159,39 @@ requires the updated server as well as the rebuilt browser component.
 
 ### One million positions
 
-Run `npm run bench:force` with the prerequisites above. Boxer uses the same force-directed
-layout ([layout](layout/src/lib.rs)) at every graph size—animated in Wasm for small graphs and
-computed in parallel across CPU cores on the server for large graphs (>20,000 nodes or >40,000
-links), returning packed `f32` coordinates directly in the compact `/api/cypher` payload (and via
-`/api/layout` for *Rearrange*). The hybrid grid preview was removed because the accelerated
-force-directed layout produces far better visual quality at comparable speed.
+The [solver](layout/src/lib.rs) uses all 100 steps on a million nodes. It caches the predicted
+positions for springs, divides work by node and link count, reuses tree storage and integrates
+forces in parallel in the original addition order. The server reads supplementary links in
+ordered batches with up to six readers on large compact results. The browser receives the
+settled positions in the original node order.
 
-On an i5-11400H with Rust 1.99.1, one [force benchmark](scripts/bench-force.mjs) for 1,000,000
-nodes and 2,635,512 links took **10.24 s** (down from 85.22 s), including local upload, 100 full
-force-directed steps, response, and decoding in Node. Native 100-step compute alone took **8.82 s**
-at 1,000,000 nodes (locality ratio `0.1464`) and **0.76 s** at 100,000 nodes. The console supports
-up to 1,000,000 drawn nodes and 4,000,000 links via compact columnar transfer (`compact: true`).
+On 2026-12-26, the seeded 1,000,000-node, 2,635,512-link sample on an i5-11400H with Rust
+1.99.1 produced these results. Timings depend on node order, CPU load and viewport size.
+
+- [Native driver](scripts/layout.rs) runs took **6.26–8.52 s** across five runs in original order
+  and five with one fixed permutation. Both orders reproduced the
+  previous solver's coordinates byte for byte on this machine.
+- [`npm run bench:force`](scripts/bench-force.mjs) took **8.03 s** for one local layout request,
+  including upload, computation, compact response and decoding in Node. This skips the database.
+- [`npm run bench:zoom -- /path/to/sample-copy`](scripts/bench-zoom.mjs) took **16.86 s** from
+  Run to visible in headless Firefox, previously 25.88 s. The new run included 1.73 s for the
+  query, 5.41 s for links and graph preparation, and **7.66 s** for layout.
+
+On 2026-12-27 the [viewport renderer](app/src/render.rs) drew all **6,317 local links at
+64×** on the same million-node sample. Three consecutive 40-event crisp sweeps in headless
+Firefox had median frame intervals of 16.58–17.62 ms and p95 of 20.06–21.40 ms. A separate
+run reached 22.04 ms median. Every sweep restored the original canvas byte for byte.
+The final full redraw took about 0.6 s including the idle delay. Set `VERBOSE=1` for the
+link count, sampling interval and render time per frame in `npm run bench:zoom`.
+The [spatial index](app/src/hit.rs) adds about 23 MB of link entries and offsets for this sample
+on top of the node picking grid. Resizing the viewport or zooming reuses it.
+
+Use a private copy of the closed sample database for the zoom benchmark. It starts a temporary
+server and sets `RELATE_EXPRESSION_MEMORY_LIMIT=512MB` for that process unless already configured.
+For the same million-row query in the interactive console, start with
+`RELATE_EXPRESSION_MEMORY_LIMIT=512MB BOXER_DB=/path/to/sample-copy npm start`. The engine's
+default 256 MB expression limit rejected this sample. Boxer's separate query memory limit
+still applies.
 
 ### Earlier console measurements (100,000 nodes)
 

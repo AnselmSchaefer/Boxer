@@ -70,7 +70,7 @@ pub struct App {
     /// `(k, ox, oy)` of the currently presented canvas pixels, for CSS-transform zoom/pan preview.
     pub drawn_view: Option<(f64, f64, f64)>,
     pub last_render_ms: f64,
-    /// While set and in the future, wheel zooming previews via CSS transform instead of blocking on CPU redraws.
+    /// Deadline to restore the complete picture after either wheel preview.
     pub zoom_until: Option<f64>,
     /// True for fast CSS-transform preview while scrolling; false for crisp redraw on every wheel step.
     pub fast_zoom: bool,
@@ -382,6 +382,7 @@ impl App {
             ("parse-ms", parse),
             ("table-ms", table),
             ("layout-ms", layout),
+            ("force-ms", ms("layout")),
         ] {
             self.report(name, value);
         }
@@ -487,8 +488,8 @@ impl App {
         }
         let panning = matches!(self.drag, Some(Drag::Pan { moved: true, .. }));
         let zooming = panning || self.zoom_until.is_some_and(|until| host::now() < until);
-        if !zooming {
-            if self.zoom_until.take().is_some() {
+        if !panning && (!zooming || !self.fast_zoom) {
+            if !zooming && self.zoom_until.take().is_some() {
                 self.dirty = true;
             }
             if std::mem::take(&mut self.dirty) {

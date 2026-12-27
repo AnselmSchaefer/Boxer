@@ -297,6 +297,15 @@ try {
   check(true, "large force layout supports smooth zoom and node dragging");
   await click("#zoom-mode");
   check((await text("zoom-mode")) === "Zoom: crisp", "zoom switches back to crisp mode");
+  const crisp = await evaluate(`(async () => {
+    const canvas = document.querySelector("#canvas"), d = document.querySelector("#plot").dataset;
+    const frame = +d.frames;
+    canvas.dispatchEvent(new WheelEvent("wheel", {bubbles:true, cancelable:true, deltaY:60, clientX:400, clientY:300}));
+    await new Promise(requestAnimationFrame);
+    return +d.frames > frame && d.zoomPreview === "1" && +d.zoomLinks > 0 && !canvas.style.transform;
+  })()`);
+  check(crisp, "crisp zoom redraws local relationships at the current scale");
+  await plot('d.zoomPreview === "0"');
   await click("#rearrange");
   await plot(`Math.abs(d.probeX - ${px}) < 2 && Math.abs(d.probeY - ${py}) < 2`, 30_000);
   check(true, "Rearrange recomputes the force layout on the server");

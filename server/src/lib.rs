@@ -3,7 +3,7 @@
 //! ```text
 //! GET  /             public/ → ../web: the console (static files)
 //! POST /api/cypher   {"query": "...", "params": {...}, "connect": true, "run": "name"} → table + graph
-//! POST /api/layout   {"nodes": count, "edges": "..."} → full force layout as [x, y]
+//! POST /api/layout   {"nodes": count, "edges": "..."} → full force layout as [x, y] or packed pairs with compact: true
 //! POST /api/stop     {"run": "..."} → stops the statement that was sent with this name
 //! GET  /api/schema   labels, relationship types, indexes, constraints, and the server's settings
 //! GET  /up           Laravel's health route

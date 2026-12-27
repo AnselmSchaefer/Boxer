@@ -62,7 +62,7 @@ pub async fn cypher(graph: Inject<Graph>, request: Request) -> laravel::Result<R
     let answer = laravel::task::spawn_blocking(move || {
         graph.with_ticket(body.run, |c, ticket| {
             let stopped = || ticket.stopped().map(|why| why.message());
-            Ok(cypher::run(
+            Ok(cypher::run_with_readers(
                 c,
                 &body.query,
                 &body.params,
@@ -70,6 +70,7 @@ pub async fn cypher(graph: Inject<Graph>, request: Request) -> laravel::Result<R
                 body.compact,
                 Limits::default(),
                 &stopped,
+                Some((&graph, ticket)),
             ))
         })
     })
@@ -127,6 +128,8 @@ pub async fn schema(graph: Inject<Graph>) -> laravel::Result<Response> {
 struct Topology<'a> {
     nodes: usize,
     edges: &'a str,
+    #[serde(default)]
+    compact: bool,
 }
 
 fn endpoints(body: Topology<'_>) -> Option<(Vec<u32>, Vec<u32>)> {
@@ -186,6 +189,7 @@ pub async fn layout(request: Request) -> laravel::Result<Response> {
         let raw = raw?;
         let body: Topology = serde_json::from_slice(&raw).ok()?;
         let n = body.nodes;
+        let compact = body.compact;
         let (src, dst) = endpoints(body)?;
         drop(raw);
         if stopped.load(Ordering::Relaxed) {
@@ -199,7 +203,11 @@ pub async fn layout(request: Request) -> laravel::Result<Response> {
             }
             sim.step();
         }
-        serde_json::to_string(&(sim.x, sim.y)).ok()
+        if compact {
+            serde_json::to_string(&cypher::encode_f32_pairs(&sim.x, &sim.y)).ok()
+        } else {
+            serde_json::to_string(&(sim.x, sim.y)).ok()
+        }
     })
     .await?;
     Ok(match result {

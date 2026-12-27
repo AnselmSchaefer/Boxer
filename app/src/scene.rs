@@ -530,16 +530,17 @@ impl App {
                 bytes.extend_from_slice(&s.to_le_bytes());
                 bytes.extend_from_slice(&t.to_le_bytes());
             }
-            let body = format!(r#"{{"nodes":{n},"edges":"{}"}}"#, BASE64_STANDARD.encode(bytes));
+            let body = format!(r#"{{"nodes":{n},"compact":true,"edges":"{}"}}"#, BASE64_STANDARD.encode(bytes));
             let req = host::post("/api/layout", &body, move |r| {
                 with_app(|a| {
                     if revision != a.layout_revision || r.status != 200 {
                         return;
                     }
                     a.rearrange_req = None;
-                    let Ok((x, y)): Result<(Vec<f64>, Vec<f64>), _> = serde_json::from_str(&r.body) else {
+                    let Ok(packed) = serde_json::from_str::<&str>(&r.body) else {
                         return;
                     };
+                    let (x, y) = wire::decode_f32_pairs(packed);
                     if x.len() != a.g.n || y.len() != a.g.n || !x.iter().chain(&y).all(|v| v.is_finite()) {
                         return;
                     }
@@ -647,11 +648,27 @@ impl App {
     pub fn draw(&mut self) {
         self.resize();
         let t = host::now();
-        self.frame.draw(&self.g, self.k, self.ox, self.oy);
+        let moving = !self.fast_zoom && self.zoom_until.is_some();
+        // Prepare the spatial index with the settled picture. Avoid rebuilding
+        // during each drag event while the node is still moving.
+        if large_graph(self.g.n, self.g.src.len()) && !matches!(self.drag, Some(Drag::Node { moved: true, .. })) {
+            self.grid.get_or_insert_with(|| Grid::with_links(&self.g));
+        }
+        if moving {
+            let grid = self.grid.get_or_insert_with(|| Grid::with_links(&self.g));
+            self.frame.draw_zoom(&self.g, grid, self.k, self.ox, self.oy);
+        } else {
+            self.frame.draw(&self.g, self.k, self.ox, self.oy);
+        }
         self.screen.present(self.frame.bytes());
         self.out.canvas.set_attr("style", "");
         self.drawn_view = Some((self.k, self.ox, self.oy));
-        self.draw_captions();
+        if !moving {
+            self.draw_captions();
+        }
+        self.report("zoom-preview", u32::from(moving));
+        self.report("zoom-links", self.frame.zoom_link_count());
+        self.report("zoom-stride", if moving { self.frame.zoom_stride } else { 0 });
         let render_ms = host::now() - t;
         self.last_render_ms = render_ms;
         self.report("render-ms", render_ms);
@@ -765,7 +782,13 @@ impl App {
 
     pub fn hit(&mut self, cx: f64, cy: f64) -> Option<usize> {
         let (x, y) = self.model_point(cx, cy);
-        let grid = self.grid.get_or_insert_with(|| Grid::build(&self.g.x, &self.g.y, &self.g.class));
+        let grid = self.grid.get_or_insert_with(|| {
+            if large_graph(self.g.n, self.g.src.len()) {
+                Grid::with_links(&self.g)
+            } else {
+                Grid::build(&self.g.x, &self.g.y, &self.g.class)
+            }
+        });
         usize::try_from(grid.find(&self.g.x, &self.g.y, x, y, self.k / self.scale)).ok()
     }
 
@@ -887,7 +910,7 @@ impl App {
         self.fast_zoom = !self.fast_zoom;
         host::store("boxer.zoom", if self.fast_zoom { "fast" } else { "crisp" });
         self.sync_zoom_mode();
-        if !self.fast_zoom && self.zoom_until.take().is_some() {
+        if self.zoom_until.take().is_some() {
             self.request_frame();
         }
     }
@@ -899,8 +922,15 @@ impl App {
         self.k = k;
         self.follow = false;
         self.report("zoom", self.k / self.scale);
-        if self.fast_zoom && self.last_render_ms > 25.0 && self.drawn_view.is_some() {
-            self.preview_transform(self.k, self.ox, self.oy);
+        let preview = if self.fast_zoom {
+            self.last_render_ms > 25.0 && self.drawn_view.is_some()
+        } else {
+            large_graph(self.g.n, self.g.src.len())
+        };
+        if preview {
+            if self.fast_zoom {
+                self.preview_transform(self.k, self.ox, self.oy);
+            }
             self.zoom_until = Some(host::now() + 140.0);
             self.dirty = true;
             self.schedule();

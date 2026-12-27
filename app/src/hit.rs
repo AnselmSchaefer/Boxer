@@ -3,7 +3,7 @@
 //! the circle of radius 4 + 2/zoom (an 8 px node plus a 2 px margin), topmost
 //! (latest) node first. Hidden nodes are not in the grid.
 
-use crate::graph::HIDDEN;
+use crate::graph::{Graph, HIDDEN};
 
 #[derive(Default)]
 pub struct Grid {
@@ -14,6 +14,10 @@ pub struct Grid {
     rows: usize,
     off: Vec<u32>,
     ids: Vec<u32>,
+    // Optional for large, settled graphs. Each cell has a contiguous range
+    // of incident edges, encoded as edge index * 2 + target-end flag.
+    link_off: Vec<u32>,
+    links: Vec<u32>,
 }
 
 impl Grid {
@@ -35,7 +39,7 @@ impl Grid {
         let cell = (2.0 * area / n as f64).sqrt().max(8.0);
         let cols = (((x1 - x0) / cell).floor() as usize + 1).max(1);
         let rows = (((y1 - y0) / cell).floor() as usize + 1).max(1);
-        let mut g = Grid { x0, y0, cell, cols, rows, off: vec![0; cols * rows + 1], ids: Vec::new() };
+        let mut g = Grid { x0, y0, cell, cols, rows, off: vec![0; cols * rows + 1], ..Grid::default() };
         let shown = |i: &usize| class[*i] & HIDDEN == 0;
         let mut cell_of = vec![0u32; n];
         for i in (0..n).filter(shown) {
@@ -54,6 +58,95 @@ impl Grid {
             fill[c] += 1;
         }
         g
+    }
+
+    /// Share the picking grid and its invalidation on drag, hide and layout.
+    /// No link walk on the first wheel event or subsequent changes of scale.
+    pub fn with_links(g: &Graph) -> Grid {
+        let mut grid = Self::build(&g.x, &g.y, &g.class);
+        grid.links.reserve(g.src.len() * 2);
+        grid.link_off.reserve(grid.off.len());
+        grid.link_off.push(0);
+        for cell in grid.off.windows(2) {
+            for &id in &grid.ids[cell[0] as usize..cell[1] as usize] {
+                for &e in g.incident(id as usize) {
+                    if g.class[g.n + e as usize] & HIDDEN == 0 {
+                        let incoming = g.src[e as usize] != id;
+                        grid.links.push(2 * e + u32::from(incoming));
+                    }
+                }
+            }
+            grid.link_off.push(grid.links.len() as u32);
+        }
+        grid
+    }
+
+    /// One contiguous range per grid row, even across many empty cells.
+    fn spans<'a>(&'a self, [left, top, right, bottom]: [f64; 4], offsets: &'a [u32])
+        -> impl Iterator<Item = (usize, usize)> + Clone + 'a
+    {
+        let first = self.cell_index(left, top);
+        let last = self.cell_index(right, bottom);
+        (first / self.cols..=last / self.cols).map(move |row| {
+            let at = row * self.cols;
+            (offsets[at + first % self.cols] as usize, offsets[at + last % self.cols + 1] as usize)
+        })
+    }
+
+    /// Keep original draw order. For wide views streaming the coordinate
+    /// columns is cheaper than sorting and random lookups.
+    pub fn view_nodes(&self, bounds: [f64; 4], limit: usize, out: &mut Vec<u32>) -> bool {
+        out.clear();
+        if self.ids.is_empty() {
+            return true;
+        }
+        let spans = self.spans(bounds, &self.off);
+        if spans.clone().map(|(start, end)| end - start).sum::<usize>() > limit {
+            return false;
+        }
+        for (start, end) in spans {
+            out.extend_from_slice(&self.ids[start..end]);
+        }
+        out.sort_unstable();
+        true
+    }
+
+    /// Return the sampling stride and unique local edges. Cell rows take two
+    /// offset lookups each, even if a row contains millions of endpoints.
+    pub fn view_links(&self, g: &Graph, bounds: [f64; 4], budget: usize, out: &mut Vec<u32>) -> usize {
+        out.clear();
+        if self.links.is_empty() {
+            return 1;
+        }
+        let [left, top, right, bottom] = bounds;
+        let spans = self.spans(bounds, &self.link_off);
+        let count: usize = spans.clone().map(|(start, end)| end - start).sum();
+        let stride = count.div_ceil(budget).max(1).next_power_of_two();
+        let inside = |x, y| left <= x && x <= right && top <= y && y <= bottom;
+        for (start, end) in spans {
+            // A stable phase per 1024 entries makes each finer sample a
+            // superset of the coarser one. Vary it across the grid to avoid
+            // consistently choosing paired targets instead of sources.
+            for block in start / stride..end.div_ceil(stride) {
+                let base = block * stride;
+                let phase = ((base >> 10) as u32).wrapping_mul(0x9e37_79b9).rotate_right(16) as usize;
+                let at = base + (phase & (stride - 1));
+                if at < start || at >= end {
+                    continue;
+                }
+                let entry = self.links[at];
+                let e = entry >> 1;
+                let [x0, y0, x1, y1] = g.ends[e as usize];
+                // Source owns an edge visible at both ends. Include incoming
+                // links with an offscreen source, and self-loops just once.
+                if (entry & 1 == 0 && inside(x0, y0))
+                    || (entry & 1 != 0 && !inside(x0, y0) && inside(x1, y1))
+                {
+                    out.push(e);
+                }
+            }
+        }
+        stride
     }
 
     fn cell_index(&self, x: f64, y: f64) -> usize {
@@ -92,6 +185,52 @@ impl Grid {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn viewport_follows_both_ends_and_filters_hidden_links() {
+        let mut g = Graph::new(
+            vec![-200., 0., 10., 200.], vec![0.; 4], vec![0; 4],
+            vec![0, 1, 2, 0, 1, 1, 1], vec![1, 2, 3, 3, 1, 2, 3],
+        );
+        g.hide(|_| false, |e| e == 6);
+        let grid = Grid::with_links(&g);
+        let mut links = Vec::new();
+        let mut check = |x, expected: &[u32]| {
+            assert_eq!(grid.view_links(&g, [x - 15., -1., x + 15., 1.], 16, &mut links), 1);
+            links.sort_unstable();
+            assert_eq!(links, expected);
+        };
+        check(0., &[0, 1, 2, 4, 5]); // incoming, parallel, outgoing, self-loop
+        check(-200., &[0, 3]);
+        check(200., &[2, 3]);
+        check(500., &[]);
+        let mut ids = Vec::new();
+        assert!(grid.view_nodes([-15., -1., 15., 1.], 2, &mut ids));
+        assert_eq!(ids, [1, 2]);
+        assert!(!grid.view_nodes([-300., -1., 300., 1.], 2, &mut ids));
+        assert!(ids.is_empty());
+    }
+
+    #[test]
+    fn sampling_depends_on_local_density_and_is_stable() {
+        let mut src = vec![0; 2000];
+        let mut dst = vec![1; 2000];
+        src.push(2);
+        dst.push(3);
+        let g = Graph::new(vec![0., 5., 200., 205.], vec![0.; 4], vec![0; 4], src, dst);
+        let grid = Grid::with_links(&g);
+        let mut links = Vec::new();
+        let wide = [-50., -1., 250., 1.];
+        assert!(grid.view_links(&g, wide, 128, &mut links) > 1);
+        assert!(!links.is_empty() && links.len() <= 128);
+        let first = links.clone();
+        grid.view_links(&g, wide, 128, &mut links);
+        assert_eq!(links, first);
+        grid.view_links(&g, wide, 256, &mut links);
+        assert!(first.iter().all(|e| links.contains(e)));
+        assert_eq!(grid.view_links(&g, [190., -1., 220., 1.], 128, &mut links), 1);
+        assert_eq!(links, [2000]);
+    }
 
     #[test]
     fn finds_the_topmost_visible_node() {

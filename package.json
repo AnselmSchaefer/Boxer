@@ -10,6 +10,7 @@
     "sample": "node scripts/sample.mjs",
     "test": "(cd layout && cargo test) && (cd app && cargo test --lib) && (cd server && cargo test --release) && ./scripts/build.sh && node scripts/test.mjs",
     "bench:force": "./scripts/build.sh && node scripts/bench-force.mjs",
+    "bench:zoom": "./scripts/build.sh && node scripts/bench-zoom.mjs",
     "bench": "./scripts/build.sh && node scripts/bench.mjs"
   }
 }
