@@ -186,6 +186,15 @@ link count, sampling interval and render time per frame in `npm run bench:zoom`.
 The [spatial index](app/src/hit.rs) adds about 23 MB of link entries and offsets for this sample
 on top of the node picking grid. Resizing the viewport or zooming reuses it.
 
+Settled redraws also use the grid in sparse views. When crossings with both endpoints outside
+the view have faded completely and nothing is selected, Boxer gathers all local links in
+original draw order. It falls back to scanning when more than 60,000 endpoint entries or
+one sixth of the graph's edge count would need sorting. The node pass uses its own limit.
+The release component accumulates subpixel colour and coverage with SIMD128. Wheel previews
+reuse scratch storage and swap pixel buffers. The component still renders on one thread.
+Run `(cd app && cargo test --lib indexed_detail_matches_streaming_after_preview_and_hide)`
+to compare settled pixels against a full scan after zooming and hiding elements.
+
 Use a private copy of the closed sample database for the zoom benchmark. It starts a temporary
 server and sets `RELATE_EXPRESSION_MEMORY_LIMIT=512MB` for that process unless already configured.
 For the same million-row query in the interactive console, start with

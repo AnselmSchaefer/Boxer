@@ -658,7 +658,7 @@ impl App {
             let grid = self.grid.get_or_insert_with(|| Grid::with_links(&self.g));
             self.frame.draw_zoom(&self.g, grid, self.k, self.ox, self.oy);
         } else {
-            self.frame.draw(&self.g, self.k, self.ox, self.oy);
+            self.frame.draw_with_grid(&self.g, self.grid.as_ref(), self.k, self.ox, self.oy);
         }
         self.screen.present(self.frame.bytes());
         self.out.canvas.set_attr("style", "");

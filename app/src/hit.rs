@@ -5,6 +5,9 @@
 
 use crate::graph::{Graph, HIDDEN};
 
+/// Limit random lookups and sorting when a sequential scan is cheaper.
+pub(crate) const VIEW_LIMIT: usize = 60_000;
+
 #[derive(Default)]
 pub struct Grid {
     x0: f64,
@@ -107,6 +110,23 @@ impl Grid {
         for (start, end) in spans {
             out.extend_from_slice(&self.ids[start..end]);
         }
+        out.sort_unstable();
+        true
+    }
+
+    /// Full detail needs the original blend order. Bound the scratch space
+    /// and sort cost by counting endpoint entries before gathering any IDs.
+    /// A picking-only grid has no link offsets and must fall back to a scan.
+    pub(crate) fn detail_links(&self, g: &Graph, bounds: [f64; 4], out: &mut Vec<u32>) -> bool {
+        out.clear();
+        if self.links.is_empty() {
+            return false;
+        }
+        let count: usize = self.spans(bounds, &self.link_off).map(|(start, end)| end - start).sum();
+        if count > VIEW_LIMIT.min(g.ends.len() / 6) {
+            return false;
+        }
+        self.view_links(g, bounds, usize::MAX, out);
         out.sort_unstable();
         true
     }

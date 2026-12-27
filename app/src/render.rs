@@ -4,7 +4,7 @@
 //! and looping links, marks for selected and pinned nodes, and a size that follows the window.
 
 use crate::graph::{FADED, Graph, HIDDEN, NODE_RADIUS, PINNED, Pick, Shape};
-use crate::hit::Grid;
+use crate::hit::{Grid, VIEW_LIMIT};
 
 const BG: u32 = 0xffffff;
 const LINK: u32 = 0xb4b4b4;
@@ -35,6 +35,33 @@ fn opacity(class: u8) -> f64 {
     if class & FADED != 0 { 0.12 } else { 1.0 }
 }
 
+/// One aligned 128-bit vector per pixel, with coverage in the fourth lane.
+#[derive(Clone, Copy, Default)]
+#[repr(C, align(16))]
+struct Coverage([f32; 4]);
+
+impl Coverage {
+    #[inline(always)]
+    fn add(&mut self, rgb: [f32; 3], weight: f32) {
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        {
+            use std::arch::wasm32::*;
+            let color = f32x4(rgb[0], rgb[1], rgb[2], 1.0);
+            let delta = f32x4_mul(color, f32x4_splat(weight));
+            // SAFETY: this exclusive reference covers exactly four initialized f32 values.
+            let p = self.0.as_mut_ptr().cast::<v128>();
+            unsafe { v128_store(p, f32x4_add(v128_load(p), delta)) }
+        }
+        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+        {
+            for (c, v) in self.0.iter_mut().zip(rgb) {
+                *c += v * weight;
+            }
+            self.0[3] += weight;
+        }
+    }
+}
+
 pub struct Frame {
     /// Size in pixels.
     pub w: usize,
@@ -53,16 +80,17 @@ pub struct Frame {
     /// Sub-pixel node pass: per pixel the summed coverage-weighted colour and summed coverage.
     /// Discs below a pixel are far too faint for 8-bit source-over (at 1M nodes one adds about
     /// 1% of a pixel, which rounds away), so they are summed in floats and resolved once.
-    acc: Vec<[f32; 4]>,
+    acc: Vec<Coverage>,
     /// The background with the edges composited, and what it was drawn for: (zoom, pan x, pan y,
     /// Graph::edge_version). Node-only changes start from it.
     base: Vec<u32>,
     base_key: Option<(f64, f64, f64, u64)>,
     /// Cached `(edge_version, link_ink_base, bbox_area)`.
     ink_cache: Option<(u64, f64, f64)>,
-    /// Reused across wheel frames, including changes in sampling density.
-    zoom_links: Vec<u32>,
-    zoom_nodes: Vec<u32>,
+    /// Scratch space shared by wheel previews and settled redraws.
+    points: Vec<(f64, f64)>,
+    view_links: Vec<u32>,
+    view_nodes: Vec<u32>,
     pub zoom_stride: usize,
 }
 
@@ -85,12 +113,13 @@ impl Frame {
             pix: vec![0; n],
             trans: vec![u16::MAX; padded],
             trans_t: vec![u16::MAX; padded],
-            acc: vec![[0.0; 4]; n],
+            acc: vec![Coverage::default(); n],
             base: vec![0; n],
             base_key: None,
             ink_cache: None,
-            zoom_links: Vec::new(),
-            zoom_nodes: Vec::new(),
+            points: Vec::with_capacity(15),
+            view_links: Vec::new(),
+            view_nodes: Vec::new(),
             zoom_stride: 1,
         }
     }
@@ -141,44 +170,56 @@ impl Frame {
 
     /// Draws the graph at zoom `k` and pan (`ox`, `oy`): screen = model * k + offset.
     pub fn draw(&mut self, g: &Graph, k: f64, ox: f64, oy: f64) {
+        self.draw_with_grid(g, None, k, ox, oy);
+    }
+
+    /// The grid must match the graph's positions and visibility.
+    pub(crate) fn draw_with_grid(&mut self, g: &Graph, grid: Option<&Grid>, k: f64, ox: f64, oy: f64) {
         let key = Some((k, ox, oy, g.edge_version));
         if self.base_key != key {
-            self.draw_edges(g, k, ox, oy, None);
+            self.draw_edges::<false>(g, k, ox, oy, grid);
             self.base_key = key;
         }
         self.pix.copy_from_slice(&self.base);
-        self.draw_nodes(g, k, ox, oy, 0..g.n);
+        self.visible_nodes::<false>(g, grid, k, ox, oy);
     }
 
     /// Draw at the actual camera scale throughout a wheel gesture. Keep this
     /// layer out of the full-detail cache, even if the gesture returns to fit.
     pub fn draw_zoom(&mut self, g: &Graph, grid: &Grid, k: f64, ox: f64, oy: f64) {
         self.base_key = None;
-        self.draw_edges(g, k, ox, oy, Some(grid));
-        self.pix.copy_from_slice(&self.base);
+        self.draw_edges::<true>(g, k, ox, oy, Some(grid));
+        // Both buffers are owned by this frame. The next settled draw
+        // rebuilds the invalidated edge layer before reading it.
+        std::mem::swap(&mut self.pix, &mut self.base);
+        self.visible_nodes::<true>(g, Some(grid), k, ox, oy);
+    }
+
+    fn visible_nodes<const MOVING: bool>(&mut self, g: &Graph, grid: Option<&Grid>, k: f64, ox: f64, oy: f64) {
         let pad = (NODE_RADIUS * k).max(MIN_RADIUS) + 1.0;
         let bounds = [
             (-ox - pad) / k, (-oy - pad) / k,
             (self.w as f64 - ox + pad) / k, (self.h as f64 - oy + pad) / k,
         ];
-        let mut nodes = std::mem::take(&mut self.zoom_nodes);
-        if grid.view_nodes(bounds, 60_000.min(g.n / 6), &mut nodes) {
-            self.zoom_dots(g, k, ox, oy, nodes.iter().map(|&id| id as usize));
-        } else {
-            self.zoom_dots(g, k, ox, oy, 0..g.n);
+        let mut nodes = std::mem::take(&mut self.view_nodes);
+        let limit = VIEW_LIMIT.min(g.n / 6);
+        nodes.clear();
+        if grid.is_some() {
+            nodes.reserve_exact(limit);
         }
-        self.zoom_nodes = nodes;
+        if grid.is_some_and(|grid| grid.view_nodes(bounds, limit, &mut nodes)) {
+            self.draw_nodes::<MOVING>(g, k, ox, oy, nodes.iter().map(|&id| id as usize));
+        } else {
+            self.draw_nodes::<MOVING>(g, k, ox, oy, 0..g.n);
+        }
+        self.view_nodes = nodes;
     }
 
     pub fn zoom_link_count(&self) -> usize {
-        self.zoom_links.len()
+        self.view_links.len()
     }
 
     fn zoom_dots(&mut self, g: &Graph, k: f64, ox: f64, oy: f64, ids: impl Iterator<Item = usize>) {
-        if NODE_RADIUS * k >= 0.7 || g.n <= 100_000 {
-            self.draw_nodes(g, k, ox, oy, ids);
-            return;
-        }
         // At overview scale a subpixel disc covers roughly one pixel.
         for i in ids {
             let x = g.x[i] * k + ox;
@@ -196,8 +237,7 @@ impl Frame {
     }
 
     /// The edge layer, composited over the background into `base`.
-    fn draw_edges(&mut self, g: &Graph, k: f64, ox: f64, oy: f64, grid: Option<&Grid>) {
-        let moving = grid.is_some();
+    fn draw_edges<const MOVING: bool>(&mut self, g: &Graph, k: f64, ox: f64, oy: f64, grid: Option<&Grid>) {
         self.trans.fill(u16::MAX);
         self.trans_t.fill(u16::MAX);
         let n = g.n;
@@ -241,15 +281,25 @@ impl Frame {
             _ => usize::MAX,
         };
         let in_view = |x: f64, y: f64| x >= vx0 && x <= vx1 && y >= vy0 && y <= vy1;
-        let mut points = Vec::new();
-        let mut local = std::mem::take(&mut self.zoom_links);
+        let mut points = std::mem::take(&mut self.points);
+        let mut local = std::mem::take(&mut self.view_links);
         local.clear();
+        if grid.is_some() {
+            local.reserve_exact(VIEW_LIMIT.min(g.ends.len()));
+        }
         let mut sample_width = width;
-        if let Some(grid) = grid {
+        // When flyovers are fully transparent, every contributing edge
+        // has an endpoint inside these bounds. Keep selected flyovers and
+        // wide views on the streaming path. Never sample settled frames.
+        let bounds = [vx0, vy0, vx1, vy1];
+        let indexed = !MOVING && dense_large && !has_selection && flyover_solid == 0.0
+            && grid.is_some_and(|grid| grid.detail_links(g, bounds, &mut local));
+        if MOVING {
+            let grid = grid.expect("wheel preview needs a grid");
             // Thin lines cost less per frame at overview scale. Compensate
             // for skipped ink so the graph stays connected as density grows.
             let budget = if width < 0.07 { 12_288 } else { 8_192 };
-            let stride = grid.view_links(g, [vx0, vy0, vx1, vy1], budget, &mut local);
+            let stride = grid.view_links(g, bounds, budget, &mut local);
             self.zoom_stride = stride;
             if stride > 1 {
                 sample_width = width.max((width * stride as f64).min(0.18));
@@ -264,7 +314,7 @@ impl Frame {
                 }
             }
         }
-        let full = if moving { 0 } else { g.ends.len() };
+        let full = if MOVING || indexed { 0 } else { g.ends.len() };
         for e in (0..full).chain(local.iter().map(|&e| e as usize)) {
             let [x0, y0, x1, y1] = g.ends[e];
             let class = g.class[n + e];
@@ -310,8 +360,12 @@ impl Frame {
                 }
             }
         }
-        self.zoom_links = local;
-        if !moving && NODE_RADIUS * k >= ARROW_RADIUS && g.ends.len() <= ARROW_EDGES {
+        self.points = points;
+        if !MOVING {
+            local.clear();
+        }
+        self.view_links = local;
+        if !MOVING && NODE_RADIUS * k >= ARROW_RADIUS && g.ends.len() <= ARROW_EDGES {
             for (e, (&[x0, y0, x1, y1], &class)) in g.ends.iter().zip(&g.class[n..]).enumerate() {
                 if class & HIDDEN != 0 {
                     continue;
@@ -346,10 +400,14 @@ impl Frame {
         }
     }
 
-    fn draw_nodes(&mut self, g: &Graph, k: f64, ox: f64, oy: f64, ids: impl Iterator<Item = usize>) {
+    fn draw_nodes<const MOVING: bool>(&mut self, g: &Graph, k: f64, ox: f64, oy: f64, ids: impl Iterator<Item = usize>) {
         let r = (NODE_RADIUS * k).max(MIN_RADIUS);
         if r < 0.7 {
-            self.splat_nodes(g, k, ox, oy, r);
+            if MOVING && g.n > 100_000 {
+                self.zoom_dots(g, k, ox, oy, ids);
+            } else {
+                self.splat_nodes(g, k, ox, oy, r, ids);
+            }
             return;
         }
         let inv_k = 1.0 / k;
@@ -390,10 +448,10 @@ impl Frame {
     /// float sums, then every touched pixel gets the mean colour at coverage 1 - e^-sum. For
     /// faint overlapping marks that equals source-over in any order, which is what lets the sums
     /// replace the per-node blend.
-    fn splat_nodes(&mut self, g: &Graph, k: f64, ox: f64, oy: f64, r: f64) {
-        self.acc.fill([0.0; 4]);
+    fn splat_nodes(&mut self, g: &Graph, k: f64, ox: f64, oy: f64, r: f64, ids: impl Iterator<Item = usize>) {
+        self.acc.fill(Coverage::default());
         let area = (std::f64::consts::PI * r * r) as f32;
-        for i in 0..g.n {
+        for i in ids {
             let (fx, fy) = ((g.x[i] * k + ox - 0.5) as f32, (g.y[i] * k + oy - 0.5) as f32);
             let outside = !(-1.0..self.w as f32).contains(&fx) || !(-1.0..self.h as f32).contains(&fy);
             if outside || g.class[i] & HIDDEN != 0 {
@@ -411,14 +469,10 @@ impl Frame {
                     continue;
                 }
                 let s = &mut self.acc[y as usize * self.w + x as usize];
-                let w = a * w;
-                s[0] += rgb[0] * w;
-                s[1] += rgb[1] * w;
-                s[2] += rgb[2] * w;
-                s[3] += w;
+                s.add(rgb, a * w);
             }
         }
-        for (p, s) in self.pix.iter_mut().zip(&self.acc) {
+        for (p, Coverage(s)) in self.pix.iter_mut().zip(&self.acc) {
             if s[3] <= 0.0 {
                 continue;
             }
@@ -656,8 +710,12 @@ mod tests {
         assert_eq!(at(&f, 200, 150), BG, "flyover edges should be suppressed when zoomed in");
         assert_ne!(at(&f, 250, 190), BG, "local edge touching visible node should still draw");
         let full = f.pix.clone();
+        let grid = Grid::with_links(&g);
+        let mut indexed = Frame::new(400, 300);
+        indexed.draw_with_grid(&g, Some(&grid), 2.0, 200.0, 150.5);
+        assert!(indexed.pix == full);
         f.draw_zoom(&g, &Grid::with_links(&g), 2.0, 200.0, 150.5);
-        assert_eq!(f.zoom_links, [10_003]);
+        assert_eq!(f.view_links, [10_003]);
         assert_ne!(at(&f, 250, 190), BG);
         assert_eq!(at(&f, 200, 150), BG);
         f.draw(&g, 2.0, 200.0, 150.5);
@@ -666,12 +724,14 @@ mod tests {
         g.select(Some(Pick::Edge(10_004)));
         f.draw(&g, 2.0, 200.0, 150.5);
         assert_eq!(at(&f, 200, 110), LINK, "selected edge should draw at full opacity");
+        indexed.draw_with_grid(&g, Some(&grid), 2.0, 200.0, 150.5);
+        assert!(indexed.pix == f.pix, "selected flyovers must survive grid reuse");
         f.draw_zoom(&g, &Grid::with_links(&g), 2.0, 200.0, 150.5);
         assert_eq!(at(&f, 200, 110), LINK);
-        assert_eq!(f.zoom_links, [10_003, 10_004], "keep local context with selection");
+        assert_eq!(f.view_links, [10_003, 10_004], "keep local context with selection");
         g.select(Some(Pick::Node(2)));
         f.draw_zoom(&g, &Grid::with_links(&g), 2.0, 200.0, 150.5);
-        assert_eq!(f.zoom_links, [10_003], "do not double draw the selected node's links");
+        assert_eq!(f.view_links, [10_003], "do not double draw the selected node's links");
     }
 
     #[test]
@@ -686,6 +746,41 @@ mod tests {
         f.draw_zoom(&g, &Grid::with_links(&g), 0.1, 3., 5.);
         assert_eq!(pixel(&f, 4, 5), BG);
         assert!(pixel(&f, 3, 5) < pixel(&f, 5, 5) && pixel(&f, 5, 5) < BG);
+    }
+
+    #[test]
+    fn indexed_detail_matches_streaming_after_preview_and_hide() {
+        // Sparse centre with two coincident nodes, a loop and parallel links.
+        // The large exterior ring keeps flyover opacity at zero when zoomed in.
+        let n = 12_000;
+        let mut x = vec![0., 0., 12., -15.];
+        let mut y = vec![0., 0., 2., -2.];
+        for i in 4..n {
+            let angle = std::f64::consts::TAU * i as f64 / n as f64;
+            x.push(angle.cos() * 20_000.);
+            y.push(angle.sin() * 20_000.);
+        }
+        let mut g = Graph::new(x, y, (0..n).map(|i| i * 713).collect(),
+            (4..n).chain([2, 0, 1, 0, 3, 5, 0]).collect(),
+            (5..n).chain([4, 0, 0, 2, 2, 0, 1, 6]).collect());
+        let mut indexed = Frame::new(160, 90);
+        for hide in [false, true] {
+            g.hide(|i| hide && i == 2, |e| hide && e == 3);
+            let grid = Grid::with_links(&g);
+            let mut ids = Vec::new();
+            assert!(grid.detail_links(&g, [-50., -50., 50., 50.], &mut ids));
+            assert!(ids.windows(2).all(|pair| pair[0] < pair[1]));
+            assert!(ids.contains(&(n - 3))); // loop
+            assert!(!grid.detail_links(&g, [-30_000., -30_000., 30_000., 30_000.], &mut ids));
+            assert!(ids.is_empty());
+            for k in [0.002, 0.1, 0.2, 2.0] {
+                let mut reference = Frame::new(160, 90);
+                reference.draw(&g, k, 80., 45.);
+                indexed.draw_zoom(&g, &grid, k, 79., 46.);
+                indexed.draw_with_grid(&g, Some(&grid), k, 80., 45.);
+                assert!(reference.pix == indexed.pix, "k={k}, hide={hide}");
+            }
+        }
     }
 
     /// `N=1000000 cargo test --release --lib draw_time -- --ignored --nocapture`
