@@ -9,7 +9,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 base64 = "0.22"
-boxer-layout = { path = "../layout" }
+cytoscapers = { git = "https://github.com/AnselmSchaefer/Cytoscapers.git", rev = "a07b749bc2aec9ca14a62624bd160c953994a6fd", default-features = false }
 # Must match wasm-tools 1.262.x.
 wit-bindgen = { version = "=0.63.0", default-features = false, features = ["macros", "realloc"] }
 polder-runtime = { git = "https://github.com/AnselmSchaefer/tender.git", rev = "48cb111747a3f972342654a21feaeefe6cb09e71" }

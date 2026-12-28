@@ -17,7 +17,7 @@ path = "src/main.rs"
 
 [dependencies]
 base64 = "0.22"
-boxer-layout = { path = "../layout" }
+cytoscapers = { git = "https://github.com/AnselmSchaefer/Cytoscapers.git", rev = "a07b749bc2aec9ca14a62624bd160c953994a6fd", default-features = false, features = ["parallel"] }
 # Laravel for Rust (beta). No default features: no Inertia, no MiniJinja views, no SQL database.
 # The page is static (public/ → ../web) and the only store is relate.
 laravel-rust = { version = "0.5", default-features = false }

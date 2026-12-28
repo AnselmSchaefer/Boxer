@@ -5,3 +5,11 @@ version = 4
 [[package]]
 name = "boxer-layout"
 version = "0.1.0"
+dependencies = [
+ "cytoscapers",
+]
+
+[[package]]
+name = "cytoscapers"
+version = "0.1.0"
+source = "git+https://github.com/AnselmSchaefer/Cytoscapers.git?rev=a07b749bc2aec9ca14a62624bd160c953994a6fd#a07b749bc2aec9ca14a62624bd160c953994a6fd"

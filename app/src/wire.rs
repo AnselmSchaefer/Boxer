@@ -90,10 +90,9 @@ impl Graph {
     }
 }
 
-/// Chunk size (4 MiB) when streaming binary columns from JS `ArrayBuffer` into Wasm linear memory.
-pub const STREAM_CHUNK: usize = 4 * 1024 * 1024;
-pub const BINARY_GRAPH_MAGIC: &[u8; 4] = b"BXG1";
-pub const BINARY_LAYOUT_MAGIC: &[u8; 4] = b"BXL1";
+pub use cytoscapers::wire::{
+    BINARY_GRAPH_MAGIC, BINARY_LAYOUT_MAGIC, STREAM_CHUNK, decode_f32_pairs_stream, pack_layout_request, stream_chunks,
+};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -130,24 +129,6 @@ struct BinaryAnswerMeta {
     plan: Option<Vec<String>>,
     notes: Vec<String>,
     graph: BinaryGraphMeta,
-}
-
-fn stream_chunks(
-    offset: &mut usize,
-    byte_len: usize,
-    align: usize,
-    read_slice: &mut impl FnMut(usize, usize) -> Vec<u8>,
-    mut on_chunk: impl FnMut(&[u8]),
-) {
-    let chunk_cap = (STREAM_CHUNK / align).max(1) * align;
-    let mut rem = byte_len;
-    while rem > 0 {
-        let take = rem.min(chunk_cap);
-        let bytes = read_slice(*offset, take);
-        on_chunk(&bytes);
-        *offset += take;
-        rem -= take;
-    }
 }
 
 /// Streams a `BXG1` binary Cypher answer in bounded 4 MiB chunks directly into typed columns.
@@ -256,23 +237,6 @@ pub fn decode_bxg1(total_len: usize, mut read_slice: impl FnMut(usize, usize) ->
             }),
         },
     })
-}
-
-/// Streams `count` packed `(f32, f32)` LE coordinate pairs in bounded chunks into `(Vec<f64>, Vec<f64>)`.
-pub fn decode_f32_pairs_stream(
-    start_offset: usize,
-    count: usize,
-    mut read_slice: impl FnMut(usize, usize) -> Vec<u8>,
-) -> (Vec<f64>, Vec<f64>) {
-    let mut off = start_offset;
-    let (mut x, mut y) = (Vec::with_capacity(count), Vec::with_capacity(count));
-    stream_chunks(&mut off, count * 8, 8, &mut read_slice, |chunk| {
-        for b in chunk.chunks_exact(8) {
-            x.push(f32::from_le_bytes(b[..4].try_into().unwrap()) as f64);
-            y.push(f32::from_le_bytes(b[4..].try_into().unwrap()) as f64);
-        }
-    });
-    (x, y)
 }
 
 pub fn decode_i64s(b64: &str) -> Vec<i64> {

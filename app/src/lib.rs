@@ -21,7 +21,9 @@ mod editor;
 pub mod graph;
 pub mod hit;
 mod host;
-pub use boxer_layout as layout;
+pub mod layout {
+    pub use cytoscapers::{ForceSim as Sim, incidence};
+}
 mod panels;
 pub mod render;
 mod scene;

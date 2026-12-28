@@ -641,13 +641,7 @@ impl App {
             self.cancel_rearrange();
             let revision = self.layout_revision;
             let n = self.g.n;
-            let mut bytes = Vec::with_capacity(8 + self.g.src.len() * 8);
-            bytes.extend_from_slice(wire::BINARY_LAYOUT_MAGIC);
-            bytes.extend_from_slice(&(n as u32).to_le_bytes());
-            for (&s, &t) in self.g.src.iter().zip(&self.g.dst) {
-                bytes.extend_from_slice(&s.to_le_bytes());
-                bytes.extend_from_slice(&t.to_le_bytes());
-            }
+            let bytes = wire::pack_layout_request(n as u32, &self.g.src, &self.g.dst);
             let req = host::post_bytes("/api/layout", &bytes, move |r| {
                 with_app(|a| {
                     if revision != a.layout_revision || r.status != 200 {
@@ -854,8 +848,8 @@ impl App {
         }
         let mut types = Vec::new();
         if r >= 5.0 * s {
-            for (e, &[x0, y0, x1, y1]) in self.g.ends.iter().enumerate().take(CANDIDATES) {
-                let (x0, y0, x1, y1) = (x0 as f64, y0 as f64, x1 as f64, y1 as f64);
+            for e in 0..self.g.ends.len().min(CANDIDATES) {
+                let [x0, y0, x1, y1] = self.g.edge_ends(e);
                 // Room for the text between the two nodes.
                 let long = matches!(self.g.shape(e), Shape::Loop(..)) || (x1 - x0).hypot(y1 - y0) * k >= 90.0 * s;
                 if !full(self.g.class[self.g.n + e]) || !long {

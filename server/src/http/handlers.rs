@@ -143,35 +143,10 @@ struct Topology<'a> {
     compact: bool,
 }
 
-const MAX_LAYOUT_NODES: usize = 10_000_000;
-const MAX_LAYOUT_EDGES: usize = 40_000_000;
-const BINARY_LAYOUT_MAGIC: &[u8; 4] = b"BXL1";
-
-fn unpack_endpoints(nodes: usize, bytes: &[u8]) -> Option<(Vec<u32>, Vec<u32>)> {
-    if !(1..=MAX_LAYOUT_NODES).contains(&nodes) {
-        return None;
-    }
-    if !bytes.len().is_multiple_of(8) || bytes.len() / 8 > MAX_LAYOUT_EDGES {
-        return None;
-    }
-    let mut src = Vec::with_capacity(bytes.len() / 8);
-    let mut dst = Vec::with_capacity(bytes.len() / 8);
-    for pair in bytes.chunks_exact(8) {
-        let s = u32::from_le_bytes(pair[..4].try_into().unwrap());
-        let t = u32::from_le_bytes(pair[4..].try_into().unwrap());
-        if s as usize >= nodes || t as usize >= nodes {
-            return None;
-        }
-        src.push(s);
-        dst.push(t);
-    }
-    Some((src, dst))
-}
-
 fn endpoints(body: Topology<'_>) -> Option<(Vec<u32>, Vec<u32>)> {
     use base64::prelude::*;
     let bytes = BASE64_STANDARD.decode(body.edges).ok()?;
-    unpack_endpoints(body.nodes, &bytes)
+    cytoscapers::wire::unpack_layout_endpoints(body.nodes, &bytes)
 }
 
 enum LayoutReply {
@@ -215,11 +190,7 @@ pub async fn layout(request: Request) -> laravel::Result<Response> {
         let _slot = slot;
         let raw = raw?;
         let (n, compact, src, dst) = if is_binary {
-            if raw.len() < 8 || &raw[..4] != BINARY_LAYOUT_MAGIC {
-                return None;
-            }
-            let n = u32::from_le_bytes(raw[4..8].try_into().unwrap()) as usize;
-            let (src, dst) = unpack_endpoints(n, &raw[8..])?;
+            let (n, src, dst) = cytoscapers::wire::decode_layout_request(&raw)?;
             (n, true, src, dst)
         } else {
             let body: Topology = serde_json::from_slice(&raw).ok()?;
@@ -232,7 +203,7 @@ pub async fn layout(request: Request) -> laravel::Result<Response> {
         if stopped.load(Ordering::Relaxed) {
             return None;
         }
-        let mut sim = boxer_layout::Sim::force(n, &src, &dst, None);
+        let mut sim = cytoscapers::ForceSim::force(n, &src, &dst, None);
         drop((src, dst));
         while !sim.settled() {
             if stopped.load(Ordering::Relaxed) {
@@ -242,7 +213,7 @@ pub async fn layout(request: Request) -> laravel::Result<Response> {
         }
         if is_binary {
             let mut out = Vec::with_capacity(sim.x.len() * 8);
-            cypher::encode_f32_pairs_raw(&sim.x, &sim.y, &mut out);
+            cytoscapers::wire::encode_f32_pairs_raw(&sim.x, &sim.y, &mut out);
             Some(LayoutReply::Binary(out))
         } else if compact {
             serde_json::to_string(&cypher::encode_f32_pairs(&sim.x, &sim.y))

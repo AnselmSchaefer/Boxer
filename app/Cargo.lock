@@ -25,7 +25,7 @@ name = "boxer"
 version = "0.1.0"
 dependencies = [
  "base64",
- "boxer-layout",
+ "cytoscapers",
  "polder-macros",
  "polder-runtime",
  "serde",
@@ -34,8 +34,9 @@ dependencies = [
 ]
 
 [[package]]
-name = "boxer-layout"
+name = "cytoscapers"
 version = "0.1.0"
+source = "git+https://github.com/AnselmSchaefer/Cytoscapers.git?rev=a07b749bc2aec9ca14a62624bd160c953994a6fd#a07b749bc2aec9ca14a62624bd160c953994a6fd"
 
 [[package]]
 name = "equivalent"

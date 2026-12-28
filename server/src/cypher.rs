@@ -44,7 +44,7 @@ impl Default for Limits {
 }
 
 /// Binary wire magic for compact Cypher answers (`BXG1` + `u32` meta len + JSON meta + packed columns).
-pub const BINARY_GRAPH_MAGIC: &[u8; 4] = b"BXG1";
+pub use cytoscapers::wire::BINARY_GRAPH_MAGIC;
 
 /// The encoded answer plus what the handler reports in `Server-Timing`.
 #[derive(Debug)]
@@ -454,17 +454,9 @@ struct BinaryAnswerMeta<'a> {
     graph: BinaryGraphOut,
 }
 
-pub(crate) fn encode_f32_pairs_raw(x: &[f64], y: &[f64], out: &mut Vec<u8>) {
-    out.reserve(x.len() * 8);
-    for (&px, &py) in x.iter().zip(y) {
-        out.extend_from_slice(&(px as f32).to_le_bytes());
-        out.extend_from_slice(&(py as f32).to_le_bytes());
-    }
-}
-
 pub(crate) fn encode_f32_pairs(x: &[f64], y: &[f64]) -> String {
     let mut bytes = Vec::with_capacity(x.len() * 8);
-    encode_f32_pairs_raw(x, y, &mut bytes);
+    cytoscapers::wire::encode_f32_pairs_raw(x, y, &mut bytes);
     BASE64_STANDARD.encode(&bytes)
 }
 
@@ -693,7 +685,7 @@ pub(crate) fn run_with_readers(
         }
 
         let t_layout = Instant::now();
-        let mut sim = boxer_layout::Sim::new(g.nodes.len(), &rel_src, &rel_dst, None);
+        let mut sim = cytoscapers::ForceSim::new(g.nodes.len(), &rel_src, &rel_dst, None);
         drop((rel_src, rel_dst));
         while !sim.settled() {
             if let Some(why) = stopped() {
@@ -704,7 +696,7 @@ pub(crate) fn run_with_readers(
         layout_ms = t_layout.elapsed().as_secs_f64() * 1e3;
         let mut positions_raw = Vec::new();
         let positions = if binary {
-            encode_f32_pairs_raw(&sim.x, &sim.y, &mut positions_raw);
+            cytoscapers::wire::encode_f32_pairs_raw(&sim.x, &sim.y, &mut positions_raw);
             String::new()
         } else {
             encode_f32_pairs(&sim.x, &sim.y)
@@ -857,29 +849,15 @@ pub(crate) fn run_with_readers(
             graph: BinaryGraphOut { truncated: g.truncated, compact: payload.meta },
         };
         let meta_bytes = serde_json::to_vec(&meta).map_err(|e| e.to_string())?;
-        let data_bytes = g.nodes.len() * (8 + 2)
-            + payload.rel_ids.len() * (8 + 2 + 8)
-            + payload.positions_raw.len();
-        let mut buf = Vec::with_capacity(8 + meta_bytes.len() + data_bytes);
-        buf.extend_from_slice(BINARY_GRAPH_MAGIC);
-        buf.extend_from_slice(&(meta_bytes.len() as u32).to_le_bytes());
-        buf.extend_from_slice(&meta_bytes);
-        for node in &g.nodes {
-            buf.extend_from_slice(&node.id.to_le_bytes());
-        }
-        for label in payload.node_labels {
-            buf.extend_from_slice(&label.to_le_bytes());
-        }
-        for rid in payload.rel_ids {
-            buf.extend_from_slice(&rid.to_le_bytes());
-        }
-        for rt in payload.rel_type {
-            buf.extend_from_slice(&rt.to_le_bytes());
-        }
-        for end in payload.rel_ends {
-            buf.extend_from_slice(&end.to_le_bytes());
-        }
-        buf.extend_from_slice(&payload.positions_raw);
+        let buf = cytoscapers::wire::encode_bxg1_frame(
+            &meta_bytes,
+            g.nodes.iter().map(|node| node.id),
+            &payload.node_labels,
+            &payload.rel_ids,
+            &payload.rel_type,
+            &payload.rel_ends,
+            &payload.positions_raw,
+        );
         return Ok(Answer {
             json: String::new(),
             binary: Some(buf),

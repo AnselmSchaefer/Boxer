@@ -95,7 +95,7 @@ async fn force_layout_uses_the_supplied_topology_only(app: Application) {
     let edge = [0, 0, 0, 0, 1, 0, 0, 0];
     let answer = ask(2, &edge).await;
     answer.assert_ok();
-    let mut sim = boxer_layout::Sim::force(2, &[0], &[1], None);
+    let mut sim = cytoscapers::ForceSim::force(2, &[0], &[1], None);
     while !sim.settled() { sim.step(); }
     let packed = app.post("/api/layout").json(json!({
         "nodes": 2, "edges": BASE64_STANDARD.encode(edge), "compact": true
