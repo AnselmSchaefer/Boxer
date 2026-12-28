@@ -103,10 +103,23 @@ async fn force_layout_uses_the_supplied_topology_only(app: Application) {
     packed.assert_ok();
     let expected: Vec<_> = (0..2).flat_map(|i| [sim.x[i] as f32, sim.y[i] as f32])
         .flat_map(f32::to_le_bytes).collect();
-    assert_eq!(packed.json(), json!(BASE64_STANDARD.encode(expected)));
+    assert_eq!(packed.json(), json!(BASE64_STANDARD.encode(&expected)));
     assert_eq!(answer.json(), serde_json::from_str::<serde_json::Value>(&serde_json::to_string(&(sim.x, sim.y)).unwrap()).unwrap());
     ask(1, &edge).await.assert_bad_request();
     ask(2, &edge[..7]).await.assert_bad_request();
-    ask(1_000_001, &[]).await.assert_bad_request();
+    ask(10_000_001, &[]).await.assert_bad_request();
+
+    // Binary BXL1 layout endpoint: raw u32 edge pairs in -> raw f32 position pairs out.
+    let mut bin_req = Vec::from(*b"BXL1");
+    bin_req.extend_from_slice(&2u32.to_le_bytes());
+    bin_req.extend_from_slice(&edge);
+    let bin_res = app
+        .post("/api/layout")
+        .header("content-type", "application/octet-stream")
+        .body(bin_req)
+        .await;
+    bin_res.assert_ok().assert_header("content-type", "application/octet-stream");
+    assert_eq!(bin_res.bytes(), expected.as_slice());
+
     app.get("/api/schema").await.assert_json(json!({ "nodes": 0, "relationships": 0 }));
 }

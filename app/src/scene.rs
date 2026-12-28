@@ -8,7 +8,6 @@ use crate::layout::Sim;
 use crate::panels::Styles;
 use crate::render::Frame;
 use crate::wire;
-use base64::prelude::*;
 use polder_runtime::DomElement;
 use serde_json::value::RawValue;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -45,11 +44,16 @@ pub enum Start {
     Keep,
 }
 
-/// The graph on screen, stored in flat columns so a million nodes fit comfortably in 32-bit Wasm.
+/// Above this node count, omit the `HashMap<i64, u32>` lookup index (~256 MB at 10M nodes)
+/// and rely on O(log N) binary search over `node_ids` (which relate returns in ascending ID order).
+const MAX_HASH_INDEX_NODES: usize = 200_000;
+
+/// The graph on screen, stored in flat columns so up to 10M nodes fit comfortably in 32-bit Wasm.
 /// Indices match `App::g`. Properties are stored per DB id, either upfront or loaded on demand.
 #[derive(Default)]
 pub struct Data {
     pub node_ids: Vec<i64>,
+    node_ids_sorted: bool,
     pub label_sets: Vec<Vec<String>>,
     pub node_label_set: Vec<u16>,
     pub node_props: HashMap<i64, Box<RawValue>>,
@@ -65,7 +69,7 @@ pub struct Data {
     pub rel_type: Vec<u16>,
     pub rel_props: HashMap<i64, Box<RawValue>>,
 
-    pub index: HashMap<i64, u32>,
+    index: HashMap<i64, u32>,
     pub captions: HashMap<u32, String>,
     /// The label each node is coloured by, as an index into `kinds`. The empty label stands for
     /// nodes without one.
@@ -80,6 +84,37 @@ impl Data {
 
     pub fn rel_count(&self) -> usize {
         self.rel_ids.len()
+    }
+
+    /// Maps a database node ID to its dense row index without keeping a huge HashMap at 1M–10M nodes.
+    pub fn lookup(&self, id: i64) -> Option<u32> {
+        if !self.index.is_empty() {
+            return self.index.get(&id).copied();
+        }
+        if self.node_ids.is_empty() {
+            return None;
+        }
+        if self.node_ids_sorted {
+            self.node_ids.binary_search(&id).ok().map(|i| i as u32)
+        } else {
+            self.node_ids.iter().position(|&x| x == id).map(|i| i as u32)
+        }
+    }
+
+    pub fn contains(&self, id: i64) -> bool {
+        self.lookup(id).is_some()
+    }
+
+    fn rebuild_index(&mut self) {
+        self.node_ids_sorted = self.node_ids.windows(2).all(|w| w[0] < w[1]);
+        if self.node_ids.len() <= MAX_HASH_INDEX_NODES {
+            self.index = HashMap::with_capacity(self.node_ids.len());
+            for (i, &id) in self.node_ids.iter().enumerate() {
+                self.index.insert(id, i as u32);
+            }
+        } else {
+            self.index = HashMap::new();
+        }
     }
 
     pub fn node_labels(&self, i: usize) -> &[String] {
@@ -115,6 +150,70 @@ impl Data {
     /// Adds what is new in `more`; returns how many nodes that is.
     pub fn merge(&mut self, more: wire::Graph) -> usize {
         let before = self.node_ids.len();
+        if let Some(b) = more.binary {
+            self.lazy_props = true;
+            for (k, v) in b.label_prop_keys {
+                let entry = self.label_prop_keys.entry(k).or_default();
+                for key in v {
+                    if !entry.contains(&key) {
+                        entry.push(key);
+                    }
+                }
+            }
+            if before == 0 {
+                self.node_ids = b.node_ids;
+                self.label_sets = b.label_sets;
+                self.node_label_set = b.node_labels;
+                self.rel_types = b.rel_types;
+                self.rel_ids = b.rel_ids;
+                self.rel_type = b.rel_type;
+                self.rel_src = b.rel_src;
+                self.rel_dst = b.rel_dst;
+                self.server_positions = b.positions.filter(|(x, y)| {
+                    x.len() == self.node_ids.len()
+                        && y.len() == self.node_ids.len()
+                        && x.iter().chain(y).all(|v| v.is_finite())
+                });
+                self.rebuild_index();
+                self.classify();
+                return self.node_ids.len();
+            }
+            let ls_map: Vec<u16> = b.label_sets.into_iter().map(|ls| self.intern_label_set(ls)).collect();
+            let rt_map: Vec<u16> = b.rel_types.into_iter().map(|rt| self.intern_rel_type(rt)).collect();
+            let mut remap = Vec::with_capacity(b.node_ids.len());
+            for (id, ls) in b.node_ids.into_iter().zip(b.node_labels) {
+                let idx = match self.lookup(id) {
+                    Some(i) => i,
+                    None => {
+                        let i = self.node_ids.len() as u32;
+                        if self.node_ids_sorted && self.node_ids.last().is_some_and(|&last| id <= last) {
+                            self.node_ids_sorted = false;
+                        }
+                        self.node_ids.push(id);
+                        self.node_label_set.push(ls_map[ls as usize]);
+                        if !self.index.is_empty() || self.node_ids.len() <= MAX_HASH_INDEX_NODES {
+                            self.index.insert(id, i);
+                        }
+                        i
+                    }
+                };
+                remap.push(idx);
+            }
+            let known: HashSet<i64> = self.rel_ids.iter().copied().collect();
+            for (((rid, rt), s), t) in b.rel_ids.into_iter().zip(b.rel_type).zip(b.rel_src).zip(b.rel_dst) {
+                if !known.contains(&rid) {
+                    self.rel_ids.push(rid);
+                    self.rel_type.push(rt_map[rt as usize]);
+                    self.rel_src.push(remap[s as usize]);
+                    self.rel_dst.push(remap[t as usize]);
+                }
+            }
+            if self.node_ids.len() > MAX_HASH_INDEX_NODES {
+                self.index = HashMap::new();
+            }
+            self.classify();
+            return self.node_ids.len() - before;
+        }
         if let Some(c) = more.compact {
             let ids = wire::decode_i64s(&c.node_ids);
             let labels = wire::decode_u16s(&c.node_labels);
@@ -144,10 +243,7 @@ impl Data {
                         && y.len() == self.node_ids.len()
                         && x.iter().chain(y).all(|v| v.is_finite())
                 });
-                self.index = HashMap::with_capacity(self.node_ids.len());
-                for (i, &id) in self.node_ids.iter().enumerate() {
-                    self.index.insert(id, i as u32);
-                }
+                self.rebuild_index();
                 self.classify();
                 return self.node_ids.len();
             }
@@ -155,12 +251,21 @@ impl Data {
             let rt_map: Vec<u16> = c.rel_types.into_iter().map(|rt| self.intern_rel_type(rt)).collect();
             let mut remap = Vec::with_capacity(ids.len());
             for (id, ls) in ids.into_iter().zip(labels) {
-                let idx = *self.index.entry(id).or_insert_with(|| {
-                    let i = self.node_ids.len() as u32;
-                    self.node_ids.push(id);
-                    self.node_label_set.push(ls_map[ls as usize]);
-                    i
-                });
+                let idx = match self.lookup(id) {
+                    Some(i) => i,
+                    None => {
+                        let i = self.node_ids.len() as u32;
+                        if self.node_ids_sorted && self.node_ids.last().is_some_and(|&last| id <= last) {
+                            self.node_ids_sorted = false;
+                        }
+                        self.node_ids.push(id);
+                        self.node_label_set.push(ls_map[ls as usize]);
+                        if !self.index.is_empty() || self.node_ids.len() <= MAX_HASH_INDEX_NODES {
+                            self.index.insert(id, i);
+                        }
+                        i
+                    }
+                };
                 remap.push(idx);
             }
             let known: HashSet<i64> = self.rel_ids.iter().copied().collect();
@@ -172,16 +277,24 @@ impl Data {
                     self.rel_dst.push(remap[t as usize]);
                 }
             }
+            if self.node_ids.len() > MAX_HASH_INDEX_NODES {
+                self.index = HashMap::new();
+            }
             self.classify();
             return self.node_ids.len() - before;
         }
 
         for n in more.nodes {
             self.node_props.insert(n.id, n.props);
-            if !self.index.contains_key(&n.id) {
+            if !self.contains(n.id) {
                 let ls = self.intern_label_set(n.labels);
                 let idx = self.node_ids.len() as u32;
-                self.index.insert(n.id, idx);
+                if self.node_ids_sorted && self.node_ids.last().is_some_and(|&last| n.id <= last) {
+                    self.node_ids_sorted = false;
+                }
+                if !self.index.is_empty() || self.node_ids.len() < MAX_HASH_INDEX_NODES {
+                    self.index.insert(n.id, idx);
+                }
                 self.node_ids.push(n.id);
                 self.node_label_set.push(ls);
             }
@@ -194,7 +307,7 @@ impl Data {
         for r in more.rels {
             self.rel_props.insert(r.id, r.props);
             if !known.contains(&r.id)
-                && let (Some(&s), Some(&t)) = (self.index.get(&r.start), self.index.get(&r.end))
+                && let (Some(s), Some(t)) = (self.lookup(r.start), self.lookup(r.end))
             {
                 let rt = self.intern_rel_type(r.kind);
                 self.rel_ids.push(r.id);
@@ -202,6 +315,9 @@ impl Data {
                 self.rel_dst.push(t);
                 self.rel_type.push(rt);
             }
+        }
+        if before == 0 {
+            self.rebuild_index();
         }
         self.classify();
         self.node_ids.len() - before
@@ -230,7 +346,7 @@ impl Data {
         self.rel_type.truncate(keep);
         self.rel_src.truncate(keep);
         self.rel_dst.truncate(keep);
-        self.index = self.node_ids.iter().enumerate().map(|(i, &id)| (id, i as u32)).collect();
+        self.rebuild_index();
         self.captions.clear();
         self.classify();
     }
@@ -525,22 +641,24 @@ impl App {
             self.cancel_rearrange();
             let revision = self.layout_revision;
             let n = self.g.n;
-            let mut bytes = Vec::with_capacity(self.g.src.len() * 8);
+            let mut bytes = Vec::with_capacity(8 + self.g.src.len() * 8);
+            bytes.extend_from_slice(wire::BINARY_LAYOUT_MAGIC);
+            bytes.extend_from_slice(&(n as u32).to_le_bytes());
             for (&s, &t) in self.g.src.iter().zip(&self.g.dst) {
                 bytes.extend_from_slice(&s.to_le_bytes());
                 bytes.extend_from_slice(&t.to_le_bytes());
             }
-            let body = format!(r#"{{"nodes":{n},"compact":true,"edges":"{}"}}"#, BASE64_STANDARD.encode(bytes));
-            let req = host::post("/api/layout", &body, move |r| {
+            let req = host::post_bytes("/api/layout", &bytes, move |r| {
                 with_app(|a| {
                     if revision != a.layout_revision || r.status != 200 {
                         return;
                     }
                     a.rearrange_req = None;
-                    let Ok(packed) = serde_json::from_str::<&str>(&r.body) else {
+                    let Some(body) = r.body else { return };
+                    if body.len() != a.g.n * 8 {
                         return;
-                    };
-                    let (x, y) = wire::decode_f32_pairs(packed);
+                    }
+                    let (x, y) = wire::decode_f32_pairs_stream(0, a.g.n, |off, len| body.slice(off, len));
                     if x.len() != a.g.n || y.len() != a.g.n || !x.iter().chain(&y).all(|v| v.is_finite()) {
                         return;
                     }
@@ -737,6 +855,7 @@ impl App {
         let mut types = Vec::new();
         if r >= 5.0 * s {
             for (e, &[x0, y0, x1, y1]) in self.g.ends.iter().enumerate().take(CANDIDATES) {
+                let (x0, y0, x1, y1) = (x0 as f64, y0 as f64, x1 as f64, y1 as f64);
                 // Room for the text between the two nodes.
                 let long = matches!(self.g.shape(e), Shape::Loop(..)) || (x1 - x0).hypot(y1 - y0) * k >= 90.0 * s;
                 if !full(self.g.class[self.g.n + e]) || !long {
@@ -974,7 +1093,7 @@ impl App {
                 let mut updated = false;
                 for n in ans.graph.nodes {
                     a.caption_pending.remove(&n.id);
-                    if let Some(&idx) = a.data.index.get(&n.id) {
+                    if let Some(idx) = a.data.lookup(n.id) {
                         a.data.node_props.insert(n.id, n.props);
                         a.data.captions.remove(&idx);
                         updated = true;
@@ -1015,7 +1134,7 @@ impl App {
             for step in 0..len {
                 let pos = (self.find_hits.2 + step) % len;
                 let id = self.find_hits.1[pos];
-                if let Some(&idx) = self.data.index.get(&id)
+                if let Some(idx) = self.data.lookup(id)
                     && self.g.class[idx as usize] & HIDDEN == 0
                 {
                     self.find_hits.2 = (pos + 1) % len;
@@ -1045,7 +1164,7 @@ impl App {
                 };
                 let mut hits = Vec::new();
                 for n in ans.graph.nodes {
-                    if a.data.index.contains_key(&n.id) {
+                    if a.data.contains(n.id) {
                         hits.push(n.id);
                         a.data.node_props.insert(n.id, n.props);
                     }
@@ -1124,7 +1243,7 @@ mod tests {
         };
         let mut d = Data::default();
         assert_eq!(
-            d.merge(wire::Graph { nodes: Vec::new(), rels: Vec::new(), truncated: false, compact: Some(compact) }),
+            d.merge(wire::Graph { nodes: Vec::new(), rels: Vec::new(), truncated: false, compact: Some(compact), binary: None }),
             3
         );
         assert!(d.lazy_props);
@@ -1143,5 +1262,34 @@ mod tests {
         assert!(l.place(100.0, 100.0, "Ada", 12.0));
         assert!(!l.place(105.0, 104.0, "Ben", 12.0));
         assert!(l.place(105.0, 116.0, "Ben", 12.0) && l.place(140.0, 100.0, "Cleo", 12.0));
+    }
+
+    #[test]
+    fn large_sorted_binary_merge_omits_hashmap_and_uses_binary_search() {
+        let n = MAX_HASH_INDEX_NODES + 5;
+        let node_ids: Vec<i64> = (1..=n as i64).map(|i| i * 3).collect();
+        let node_labels = vec![0u16; n];
+        let bin = wire::BinaryCompactGraph {
+            nodes: n,
+            rels: 1,
+            label_sets: vec![vec!["A".into()]],
+            node_ids,
+            node_labels,
+            rel_types: vec!["R".into()],
+            rel_ids: vec![99],
+            rel_type: vec![0],
+            rel_src: vec![0],
+            rel_dst: vec![(n - 1) as u32],
+            positions: None,
+            prop_keys: Vec::new(),
+            label_prop_keys: BTreeMap::new(),
+        };
+        let mut d = Data::default();
+        assert_eq!(d.merge(wire::Graph { nodes: Vec::new(), rels: Vec::new(), truncated: false, compact: None, binary: Some(bin) }), n);
+        assert!(d.index.is_empty(), "large graphs should not allocate a HashMap index");
+        assert!(d.node_ids_sorted);
+        assert_eq!(d.lookup(3), Some(0));
+        assert_eq!(d.lookup((n as i64) * 3), Some((n - 1) as u32));
+        assert_eq!(d.lookup(4), None);
     }
 }

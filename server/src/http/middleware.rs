@@ -49,8 +49,10 @@ pub async fn same_origin(request: Request, next: Next) -> laravel::Result<Respon
     if !host_ok || !origin_ok {
         laravel::abort!(403);
     }
-    let json = request.header("content-type").is_some_and(|t| t.starts_with("application/json"));
-    if request.method().as_str() == "POST" && !json {
+    let allowed = request
+        .header("content-type")
+        .is_some_and(|t| t.starts_with("application/json") || t.starts_with("application/octet-stream"));
+    if request.method().as_str() == "POST" && !allowed {
         laravel::abort!(415);
     }
     Ok(next.run(request).await)

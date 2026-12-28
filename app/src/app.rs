@@ -282,10 +282,10 @@ impl App {
         self.out.summary.set_text("Running …");
         self.set_running(true);
         let run = self.run_name();
-        let body = serde_json::json!({ "query": query, "params": params, "connect": connect, "compact": true, "run": run }).to_string();
+        let body = serde_json::json!({ "query": query, "params": params, "connect": connect, "compact": true, "binary": true, "run": run }).to_string();
         self.started = Some(host::now());
-        host::post("/api/cypher", &body, move |r| {
-            let changed = with_app(|a| a.seq == seq && a.received(r, around)).unwrap_or(false);
+        host::post_binary("/api/cypher", &body, move |r| {
+            let changed = with_app(|a| a.seq == seq && a.received_binary(r, around)).unwrap_or(false);
             if changed {
                 crate::load_schema(false);
             }
@@ -313,13 +313,14 @@ impl App {
         self.report("ready", 1);
     }
 
-    /// Shows an answer; true if the statement changed the database.
-    fn received(&mut self, r: host::Response, around: Option<i64>) -> bool {
+    /// Shows a binary (`BXG1`) or JSON answer; true if the statement changed the database.
+    fn received_binary(&mut self, r: host::BinaryResponse, around: Option<i64>) -> bool {
         let Some(start) = self.started.take() else { return false };
         self.set_running(false);
         let request = r.loaded_at - start;
         if r.status != 200 {
-            let text = match serde_json::from_str::<wire::Failure>(&r.body) {
+            let body_text = r.body.as_ref().map(host::BinaryBody::to_string_lossy).unwrap_or_default();
+            let text = match serde_json::from_str::<wire::Failure>(&body_text) {
                 Ok(f) => f.error,
                 Err(_) if r.status == 0 => "The server cannot be reached. Is it still running?".to_string(),
                 Err(_) => format!("The server answered with HTTP {}.", r.status),
@@ -328,19 +329,35 @@ impl App {
             // One of several statements may have been applied before.
             return text.contains("have been applied");
         }
+        let Some(body) = r.body else {
+            self.fail("The server returned an empty response.");
+            return false;
+        };
         let server = server_timing(r.server_timing.as_deref());
         let ms = |name| server.get(name).copied().unwrap_or(0.0);
-        let bytes = r.body.len();
+        let bytes = body.len();
         let t = host::now();
-        let answer: wire::Answer = match serde_json::from_str(&r.body) {
-            Ok(a) => a,
-            Err(e) => {
-                self.fail(&format!("The server's answer cannot be read: {e}"));
-                return false;
+        let is_bxg1 = bytes >= 4 && body.slice(0, 4) == wire::BINARY_GRAPH_MAGIC;
+        let answer: wire::Answer = if is_bxg1 {
+            match wire::decode_bxg1(bytes, |off, len| body.slice(off, len)) {
+                Ok(a) => a,
+                Err(e) => {
+                    self.fail(&format!("The server's binary answer cannot be read: {e}"));
+                    return false;
+                }
+            }
+        } else {
+            let text = body.to_string_lossy();
+            match serde_json::from_str(&text) {
+                Ok(a) => a,
+                Err(e) => {
+                    self.fail(&format!("The server's answer cannot be read: {e}"));
+                    return false;
+                }
             }
         };
-        drop(r.body);
-        let parse = r.copy_ms + host::now() - t;
+        drop(body);
+        let parse = host::now() - t;
         let changed = answer.query_type != "r" || !answer.stats.is_empty();
 
         let t = host::now();
@@ -366,7 +383,7 @@ impl App {
             self.follow = true;
             self.paused = false;
         }
-        let from = around.and_then(|id| self.data.index.get(&id).copied());
+        let from = around.and_then(|id| self.data.lookup(id));
         self.data.merge(answer.graph);
         self.rebuild(from.map_or(Start::Fresh, Start::Around));
         self.inspect(from.map(|i| Pick::Node(i as usize)));
@@ -422,7 +439,7 @@ impl App {
         }
         parts.extend(a.stats.iter().map(|(k, v)| counter(*v, k)));
         if around.is_some() {
-            let new = a.graph.nodes.iter().filter(|n| !self.data.index.contains_key(&n.id)).count();
+            let new = a.graph.nodes.iter().filter(|n| !self.data.contains(n.id)).count();
             parts.push(format!("{} added", count(new, "node")));
         } else if !a.columns.is_empty() {
             parts.push(count(a.row_count, "row"));

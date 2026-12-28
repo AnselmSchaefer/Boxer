@@ -12,9 +12,9 @@ use crate::wasm::js::{
     callbacks::{EventListener, FrameCallback, KeyListener, MouseListener, WheelListener},
     cast, console,
     global::{
-        CanvasRenderingContext2d, DomRect, Element, Event, HtmlCanvasElement, HtmlDocument, HtmlInputElement, HtmlTextAreaElement,
-        ImageData, KeyboardEvent, MouseEvent, Uint8ClampedArray, WheelEvent, XmlHttpRequest, add_event_listener,
-        device_pixel_ratio, document, local_storage, performance, request_animation_frame,
+        ArrayBuffer, CanvasRenderingContext2d, DomRect, Element, Event, HtmlCanvasElement, HtmlDocument, HtmlInputElement,
+        HtmlTextAreaElement, ImageData, KeyboardEvent, MouseEvent, Uint8Array, Uint8ClampedArray, WheelEvent, XmlHttpRequest,
+        add_event_listener, device_pixel_ratio, document, local_storage, performance, request_animation_frame,
     },
 };
 use polder_runtime::{DomElement, DomHost, DomInput, DomText};
@@ -314,6 +314,7 @@ impl BrowserDom {
         black_box(CanvasRenderingContext2d::stroke_style as fn(&_) -> _);
         black_box(CanvasRenderingContext2d::line_width as fn(&_) -> _);
         black_box(CanvasRenderingContext2d::text_align as fn(&_) -> _);
+        black_box(XmlHttpRequest::response_type as fn(&_) -> _);
         Self { doc: document() }
     }
 
@@ -344,15 +345,104 @@ impl DomHost for BrowserDom {
 
 // ---------- HTTP (XMLHttpRequest) ----------
 
-/// A finished request: status, body and the `Server-Timing` header.
+/// A finished text request: status and body.
 pub struct Response {
     pub status: u32,
     pub body: String,
+}
+
+/// Chunked zero-spike reader over a JS `ArrayBuffer` returned by `XMLHttpRequest`.
+pub struct BinaryBody {
+    _buf: ArrayBuffer,
+    view: Uint8Array,
+    len: usize,
+}
+
+impl BinaryBody {
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn slice(&self, offset: usize, len: usize) -> Vec<u8> {
+        if len == 0 {
+            return Vec::new();
+        }
+        let end = (offset + len).min(self.len);
+        self.view.subarray(offset as u32, end as u32)
+    }
+
+    pub fn to_string_lossy(&self) -> String {
+        let bytes = self.slice(0, self.len);
+        String::from_utf8(bytes).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+    }
+}
+
+/// A finished binary/arraybuffer request (can hold either raw `BXG1` columns or JSON text).
+pub struct BinaryResponse {
+    pub status: u32,
+    pub body: Option<BinaryBody>,
     pub server_timing: Option<String>,
-    /// performance.now() when the `load` event ran, before the body is copied into Wasm.
     pub loaded_at: f64,
-    /// Milliseconds spent copying the body (a JS string) into Wasm memory as UTF-8.
-    pub copy_ms: f64,
+}
+
+/// `POST url` with a JSON body, reading the response as an `ArrayBuffer` so large binary
+/// responses can be streamed in bounded chunks into Wasm linear memory without Base64/string spikes.
+pub fn post_binary(url: &str, json: &str, done: impl FnOnce(BinaryResponse) + 'static) -> Request {
+    request_binary(url, "application/json", Some(json), None, done)
+}
+
+/// `POST url` with a raw `application/octet-stream` body, reading the response as an `ArrayBuffer`.
+pub fn post_bytes(url: &str, bytes: &[u8], done: impl FnOnce(BinaryResponse) + 'static) -> Request {
+    request_binary(url, "application/octet-stream", None, Some(bytes), done)
+}
+
+fn request_binary(
+    url: &str,
+    content_type: &str,
+    json: Option<&str>,
+    raw_bytes: Option<&[u8]>,
+    done: impl FnOnce(BinaryResponse) + 'static,
+) -> Request {
+    let xhr = XmlHttpRequest::new();
+    let pending = Rc::new(RefCell::new(None::<XmlHttpRequest>));
+    let done = Rc::new(RefCell::new(Some(done)));
+    let (x, d) = (pending.clone(), done.clone());
+    let load = event_listener(move |_| {
+        let Some(x) = x.take() else { return };
+        let loaded_at = now();
+        let status = x.status();
+        let server_timing = x.get_response_header("server-timing");
+        let buf = x.response();
+        let len = buf.byte_length() as usize;
+        let view = Uint8Array::new(&buf);
+        let body = Some(BinaryBody { _buf: buf, view, len });
+        if let Some(f) = d.borrow_mut().take() {
+            f(BinaryResponse { status, body, server_timing, loaded_at });
+        }
+    });
+    let d = done;
+    let x = pending.clone();
+    let error = event_listener(move |_| {
+        x.take();
+        if let Some(f) = d.borrow_mut().take() {
+            f(BinaryResponse { status: 0, body: None, server_timing: None, loaded_at: now() });
+        }
+    });
+    xhr.add_event_listener("load", &load);
+    xhr.add_event_listener("error", &error);
+    xhr.open("POST", url);
+    xhr.set_response_type("arraybuffer");
+    xhr.set_request_header("Content-Type", content_type);
+    if let Some(body) = json {
+        xhr.send_body(body);
+    } else if let Some(bytes) = raw_bytes {
+        xhr.send_bytes(bytes);
+    } else {
+        xhr.send();
+    }
+    *pending.borrow_mut() = Some(xhr);
+    std::mem::forget((load, error));
+    Request(pending)
 }
 
 /// The `<textarea>` with this id (traps if the element is something else).
@@ -401,13 +491,10 @@ fn request(method: &str, url: &str, json: Option<&str>, done: impl FnOnce(Respon
     let (x, d) = (pending.clone(), done.clone());
     let load = event_listener(move |_| {
         let Some(x) = x.take() else { return };
-        let loaded_at = now();
         let status = x.status();
         let body = x.response_text();
-        let copy_ms = now() - loaded_at;
-        let server_timing = x.get_response_header("server-timing");
         if let Some(f) = d.borrow_mut().take() {
-            f(Response { status, body, server_timing, loaded_at, copy_ms });
+            f(Response { status, body });
         }
     });
     let d = done;
@@ -415,7 +502,7 @@ fn request(method: &str, url: &str, json: Option<&str>, done: impl FnOnce(Respon
     let error = event_listener(move |_| {
         x.take();
         if let Some(f) = d.borrow_mut().take() {
-            f(Response { status: 0, body: String::new(), server_timing: None, loaded_at: now(), copy_ms: 0.0 });
+            f(Response { status: 0, body: String::new() });
         }
     });
     xhr.add_event_listener("load", &load);

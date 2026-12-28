@@ -42,6 +42,23 @@ pub struct CompactGraph {
     pub label_prop_keys: BTreeMap<String, Vec<String>>,
 }
 
+/// Pre-decoded binary columnar graph streamed directly from `BXG1` chunks without Base64/JSON spikes.
+pub struct BinaryCompactGraph {
+    pub nodes: usize,
+    pub rels: usize,
+    pub label_sets: Vec<Vec<String>>,
+    pub node_ids: Vec<i64>,
+    pub node_labels: Vec<u16>,
+    pub rel_types: Vec<String>,
+    pub rel_ids: Vec<i64>,
+    pub rel_type: Vec<u16>,
+    pub rel_src: Vec<u32>,
+    pub rel_dst: Vec<u32>,
+    pub positions: Option<(Vec<f64>, Vec<f64>)>,
+    pub prop_keys: Vec<String>,
+    pub label_prop_keys: BTreeMap<String, Vec<String>>,
+}
+
 #[derive(Deserialize)]
 pub struct Graph {
     pub nodes: Vec<Node>,
@@ -49,20 +66,213 @@ pub struct Graph {
     pub truncated: bool,
     #[serde(default)]
     pub compact: Option<CompactGraph>,
+    #[serde(skip)]
+    pub binary: Option<BinaryCompactGraph>,
 }
 
 impl Graph {
     pub fn node_count(&self) -> usize {
+        if let Some(b) = &self.binary {
+            return b.nodes;
+        }
         self.compact.as_ref().map_or(self.nodes.len(), |c| c.nodes)
     }
 
     pub fn rel_count(&self) -> usize {
+        if let Some(b) = &self.binary {
+            return b.rels;
+        }
         self.compact.as_ref().map_or(self.rels.len(), |c| c.rels)
     }
 
     pub fn is_empty(&self) -> bool {
         self.node_count() == 0
     }
+}
+
+/// Chunk size (4 MiB) when streaming binary columns from JS `ArrayBuffer` into Wasm linear memory.
+pub const STREAM_CHUNK: usize = 4 * 1024 * 1024;
+pub const BINARY_GRAPH_MAGIC: &[u8; 4] = b"BXG1";
+pub const BINARY_LAYOUT_MAGIC: &[u8; 4] = b"BXL1";
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BinaryCompactMeta {
+    nodes: usize,
+    rels: usize,
+    label_sets: Vec<Vec<String>>,
+    rel_types: Vec<String>,
+    #[serde(default)]
+    has_positions: bool,
+    #[serde(default)]
+    prop_keys: Vec<String>,
+    #[serde(default)]
+    label_prop_keys: BTreeMap<String, Vec<String>>,
+}
+
+#[derive(Deserialize)]
+struct BinaryGraphMeta {
+    truncated: bool,
+    compact: BinaryCompactMeta,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BinaryAnswerMeta {
+    statements: u32,
+    columns: Vec<String>,
+    rows: Vec<Vec<String>>,
+    cell_nodes: Vec<Vec<Option<i64>>>,
+    row_count: usize,
+    truncated: bool,
+    query_type: String,
+    stats: BTreeMap<String, i64>,
+    plan: Option<Vec<String>>,
+    notes: Vec<String>,
+    graph: BinaryGraphMeta,
+}
+
+fn stream_chunks(
+    offset: &mut usize,
+    byte_len: usize,
+    align: usize,
+    read_slice: &mut impl FnMut(usize, usize) -> Vec<u8>,
+    mut on_chunk: impl FnMut(&[u8]),
+) {
+    let chunk_cap = (STREAM_CHUNK / align).max(1) * align;
+    let mut rem = byte_len;
+    while rem > 0 {
+        let take = rem.min(chunk_cap);
+        let bytes = read_slice(*offset, take);
+        on_chunk(&bytes);
+        *offset += take;
+        rem -= take;
+    }
+}
+
+/// Streams a `BXG1` binary Cypher answer in bounded 4 MiB chunks directly into typed columns.
+pub fn decode_bxg1(total_len: usize, mut read_slice: impl FnMut(usize, usize) -> Vec<u8>) -> Result<Answer, String> {
+    if total_len < 8 {
+        return Err("truncated binary header".into());
+    }
+    let header = read_slice(0, 8);
+    if header.len() < 8 || &header[..4] != BINARY_GRAPH_MAGIC {
+        return Err("invalid binary magic".into());
+    }
+    let meta_len = u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize;
+    if 8 + meta_len > total_len {
+        return Err("truncated binary metadata".into());
+    }
+    let meta_bytes = read_slice(8, meta_len);
+    let meta: BinaryAnswerMeta = serde_json::from_slice(&meta_bytes).map_err(|e| e.to_string())?;
+    drop(meta_bytes);
+
+    let c = meta.graph.compact;
+    let (n, m) = (c.nodes, c.rels);
+    let expected = 8
+        + meta_len
+        + n.saturating_mul(10)
+        + m.saturating_mul(18)
+        + if c.has_positions { n.saturating_mul(8) } else { 0 };
+    if total_len < expected {
+        return Err(format!("truncated binary columns: expected {expected} bytes, got {total_len}"));
+    }
+
+    let mut off = 8 + meta_len;
+    let mut node_ids = Vec::with_capacity(n);
+    stream_chunks(&mut off, n * 8, 8, &mut read_slice, |chunk| {
+        for b in chunk.chunks_exact(8) {
+            node_ids.push(i64::from_le_bytes(b.try_into().unwrap()));
+        }
+    });
+
+    let mut node_labels = Vec::with_capacity(n);
+    stream_chunks(&mut off, n * 2, 2, &mut read_slice, |chunk| {
+        for b in chunk.chunks_exact(2) {
+            node_labels.push(u16::from_le_bytes(b.try_into().unwrap()));
+        }
+    });
+
+    let mut rel_ids = Vec::with_capacity(m);
+    stream_chunks(&mut off, m * 8, 8, &mut read_slice, |chunk| {
+        for b in chunk.chunks_exact(8) {
+            rel_ids.push(i64::from_le_bytes(b.try_into().unwrap()));
+        }
+    });
+
+    let mut rel_type = Vec::with_capacity(m);
+    stream_chunks(&mut off, m * 2, 2, &mut read_slice, |chunk| {
+        for b in chunk.chunks_exact(2) {
+            rel_type.push(u16::from_le_bytes(b.try_into().unwrap()));
+        }
+    });
+
+    let mut rel_src = Vec::with_capacity(m);
+    let mut rel_dst = Vec::with_capacity(m);
+    stream_chunks(&mut off, m * 8, 8, &mut read_slice, |chunk| {
+        for b in chunk.chunks_exact(8) {
+            rel_src.push(u32::from_le_bytes(b[..4].try_into().unwrap()));
+            rel_dst.push(u32::from_le_bytes(b[4..].try_into().unwrap()));
+        }
+    });
+
+    let positions = if c.has_positions {
+        let (x, y) = decode_f32_pairs_stream(off, n, &mut read_slice);
+        Some((x, y))
+    } else {
+        None
+    };
+
+    Ok(Answer {
+        statements: meta.statements,
+        columns: meta.columns,
+        rows: meta.rows,
+        cell_nodes: meta.cell_nodes,
+        row_count: meta.row_count,
+        truncated: meta.truncated,
+        query_type: meta.query_type,
+        stats: meta.stats,
+        plan: meta.plan,
+        notes: meta.notes,
+        graph: Graph {
+            nodes: Vec::new(),
+            rels: Vec::new(),
+            truncated: meta.graph.truncated,
+            compact: None,
+            binary: Some(BinaryCompactGraph {
+                nodes: n,
+                rels: m,
+                label_sets: c.label_sets,
+                node_ids,
+                node_labels,
+                rel_types: c.rel_types,
+                rel_ids,
+                rel_type,
+                rel_src,
+                rel_dst,
+                positions,
+                prop_keys: c.prop_keys,
+                label_prop_keys: c.label_prop_keys,
+            }),
+        },
+    })
+}
+
+/// Streams `count` packed `(f32, f32)` LE coordinate pairs in bounded chunks into `(Vec<f64>, Vec<f64>)`.
+pub fn decode_f32_pairs_stream(
+    start_offset: usize,
+    count: usize,
+    mut read_slice: impl FnMut(usize, usize) -> Vec<u8>,
+) -> (Vec<f64>, Vec<f64>) {
+    let mut off = start_offset;
+    let (mut x, mut y) = (Vec::with_capacity(count), Vec::with_capacity(count));
+    stream_chunks(&mut off, count * 8, 8, &mut read_slice, |chunk| {
+        for b in chunk.chunks_exact(8) {
+            x.push(f32::from_le_bytes(b[..4].try_into().unwrap()) as f64);
+            y.push(f32::from_le_bytes(b[4..].try_into().unwrap()) as f64);
+        }
+    });
+    (x, y)
 }
 
 pub fn decode_i64s(b64: &str) -> Vec<i64> {
@@ -318,5 +528,52 @@ mod tests {
     fn names_and_numbers() {
         assert_eq!((cypher_name("Person"), cypher_name("My Label")), ("Person".into(), "`My Label`".into()));
         assert_eq!((count(1, "node"), count(1_234_567, "node")), ("1 node".into(), "1,234,567 nodes".into()));
+    }
+
+    #[test]
+    fn bxg1_binary_stream_round_trips_columns_and_positions() {
+        let meta = serde_json::json!({
+            "statements": 1,
+            "columns": ["n"],
+            "rows": [],
+            "cellNodes": [],
+            "rowCount": 3,
+            "truncated": false,
+            "queryType": "r",
+            "stats": {},
+            "plan": null,
+            "notes": [],
+            "graph": {
+                "truncated": false,
+                "compact": {
+                    "nodes": 3,
+                    "rels": 2,
+                    "labelSets": [["A"], ["B"]],
+                    "relTypes": ["R"],
+                    "hasPositions": true,
+                    "propKeys": ["name"],
+                    "labelPropKeys": {"A": ["name"]}
+                }
+            }
+        });
+        let meta_bytes = serde_json::to_vec(&meta).unwrap();
+        let mut raw = Vec::new();
+        raw.extend_from_slice(BINARY_GRAPH_MAGIC);
+        raw.extend_from_slice(&(meta_bytes.len() as u32).to_le_bytes());
+        raw.extend_from_slice(&meta_bytes);
+        for id in [10i64, 20, 30] { raw.extend_from_slice(&id.to_le_bytes()); }
+        for l in [0u16, 1, 0] { raw.extend_from_slice(&l.to_le_bytes()); }
+        for rid in [100i64, 101] { raw.extend_from_slice(&rid.to_le_bytes()); }
+        for rt in [0u16, 0] { raw.extend_from_slice(&rt.to_le_bytes()); }
+        for end in [0u32, 1, 1, 2] { raw.extend_from_slice(&end.to_le_bytes()); }
+        for p in [1.5f32, -2.5, 3.0, 4.0, -5.0, 6.25] { raw.extend_from_slice(&p.to_le_bytes()); }
+
+        let ans = decode_bxg1(raw.len(), |off, len| raw[off..off + len].to_vec()).unwrap();
+        let bin = ans.graph.binary.expect("binary compact graph");
+        assert_eq!(bin.node_ids, [10, 20, 30]);
+        assert_eq!(bin.node_labels, [0, 1, 0]);
+        assert_eq!(bin.rel_ids, [100, 101]);
+        assert_eq!((bin.rel_src, bin.rel_dst), (vec![0, 1], vec![1, 2]));
+        assert_eq!(bin.positions, Some((vec![1.5, 3.0, -5.0], vec![-2.5, 4.0, 6.25])));
     }
 }

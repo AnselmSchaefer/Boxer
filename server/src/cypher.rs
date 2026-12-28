@@ -39,14 +39,19 @@ pub struct Limits {
 
 impl Default for Limits {
     fn default() -> Self {
-        Limits { max_rows: 2_000_000, table_rows: 1_000, max_nodes: 1_000_000 }
+        Limits { max_rows: 20_000_000, table_rows: 1_000, max_nodes: 10_000_000 }
     }
 }
+
+/// Binary wire magic for compact Cypher answers (`BXG1` + `u32` meta len + JSON meta + packed columns).
+pub const BINARY_GRAPH_MAGIC: &[u8; 4] = b"BXG1";
 
 /// The encoded answer plus what the handler reports in `Server-Timing`.
 #[derive(Debug)]
 pub struct Answer {
     pub json: String,
+    /// Present when `binary: true` and compact columnar encoding was selected.
+    pub binary: Option<Vec<u8>>,
     /// The user's statements.
     pub query_ms: f64,
     /// The endpoint and connect reads.
@@ -415,12 +420,51 @@ fn encode_u32s(xs: impl Iterator<Item = u32>, len: usize) -> String {
     BASE64_STANDARD.encode(&bytes)
 }
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BinaryCompactMeta {
+    nodes: usize,
+    rels: usize,
+    label_sets: Vec<Vec<String>>,
+    rel_types: Vec<String>,
+    has_positions: bool,
+    prop_keys: Vec<String>,
+    label_prop_keys: BTreeMap<String, Vec<String>>,
+}
+
+#[derive(serde::Serialize)]
+struct BinaryGraphOut {
+    truncated: bool,
+    compact: BinaryCompactMeta,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BinaryAnswerMeta<'a> {
+    statements: usize,
+    columns: &'a [String],
+    rows: Vec<Vec<String>>,
+    cell_nodes: Vec<Vec<Option<i64>>>,
+    row_count: usize,
+    truncated: bool,
+    query_type: &'static str,
+    stats: Json,
+    plan: Option<Vec<String>>,
+    notes: Vec<String>,
+    graph: BinaryGraphOut,
+}
+
+pub(crate) fn encode_f32_pairs_raw(x: &[f64], y: &[f64], out: &mut Vec<u8>) {
+    out.reserve(x.len() * 8);
+    for (&px, &py) in x.iter().zip(y) {
+        out.extend_from_slice(&(px as f32).to_le_bytes());
+        out.extend_from_slice(&(py as f32).to_le_bytes());
+    }
+}
+
 pub(crate) fn encode_f32_pairs(x: &[f64], y: &[f64]) -> String {
     let mut bytes = Vec::with_capacity(x.len() * 8);
-    for (&px, &py) in x.iter().zip(y) {
-        bytes.extend_from_slice(&(px as f32).to_le_bytes());
-        bytes.extend_from_slice(&(py as f32).to_le_bytes());
-    }
+    encode_f32_pairs_raw(x, y, &mut bytes);
     BASE64_STANDARD.encode(&bytes)
 }
 
@@ -436,19 +480,21 @@ pub fn run(
     limits: Limits,
     stopped: &dyn Fn() -> Option<String>,
 ) -> Result<Answer, String> {
-    run_with_readers(c, text, params, connect, compact, limits, stopped, None)
+    run_with_readers(c, text, params, connect, compact, false, limits, stopped, None)
 }
 
 type Readers<'a> = (&'a crate::graph::Graph, &'a crate::running::Ticket);
 
 /// As in the serial path, these are supplementary reads after the original
 /// statements commit. Only the server can supply extra connections to the same DB.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn run_with_readers(
     c: &mut Connection,
     text: &str,
     params: &Map<String, Json>,
     connect: bool,
     compact: bool,
+    binary: bool,
     limits: Limits,
     stopped: &dyn Fn() -> Option<String>,
     readers: Option<Readers<'_>>,
@@ -518,7 +564,16 @@ pub(crate) fn run_with_readers(
     }
 
     let use_compact = compact && (g.nodes.len() > COMPACT_NODES || g.rels.len() > COMPACT_RELS);
+    struct BinaryCompactPayload {
+        meta: BinaryCompactMeta,
+        node_labels: Vec<u16>,
+        rel_ids: Vec<i64>,
+        rel_type: Vec<u16>,
+        rel_ends: Vec<u32>,
+        positions_raw: Vec<u8>,
+    }
     let mut compact_graph = None;
+    let mut binary_payload = None;
     let mut layout_ms = 0.0;
 
     if use_compact {
@@ -647,7 +702,13 @@ pub(crate) fn run_with_readers(
             sim.step();
         }
         layout_ms = t_layout.elapsed().as_secs_f64() * 1e3;
-        let positions = encode_f32_pairs(&sim.x, &sim.y);
+        let mut positions_raw = Vec::new();
+        let positions = if binary {
+            encode_f32_pairs_raw(&sim.x, &sim.y, &mut positions_raw);
+            String::new()
+        } else {
+            encode_f32_pairs(&sim.x, &sim.y)
+        };
         drop(sim);
 
         let mut label_sets: Vec<Vec<String>> = Vec::new();
@@ -702,20 +763,39 @@ pub(crate) fn run_with_readers(
             })
             .collect();
 
-        compact_graph = Some(CompactGraph {
-            nodes: g.nodes.len(),
-            rels: rel_ids.len(),
-            label_sets,
-            node_ids: encode_i64s(g.nodes.iter().map(|n| n.id), g.nodes.len()),
-            node_labels: encode_u16s(node_labels.into_iter(), g.nodes.len()),
-            rel_types,
-            rel_ids: encode_i64s(rel_ids.iter().copied(), rel_ids.len()),
-            rel_type: encode_u16s(rel_type.iter().copied(), rel_type.len()),
-            rel_ends: encode_u32s(rel_ends.iter().copied(), rel_ends.len()),
-            positions,
-            prop_keys: prop_keys.into_iter().collect(),
-            label_prop_keys,
-        });
+        if binary {
+            binary_payload = Some(BinaryCompactPayload {
+                meta: BinaryCompactMeta {
+                    nodes: g.nodes.len(),
+                    rels: rel_ids.len(),
+                    label_sets,
+                    rel_types,
+                    has_positions: !positions_raw.is_empty(),
+                    prop_keys: prop_keys.into_iter().collect(),
+                    label_prop_keys,
+                },
+                node_labels,
+                rel_ids,
+                rel_type,
+                rel_ends,
+                positions_raw,
+            });
+        } else {
+            compact_graph = Some(CompactGraph {
+                nodes: g.nodes.len(),
+                rels: rel_ids.len(),
+                label_sets,
+                node_ids: encode_i64s(g.nodes.iter().map(|n| n.id), g.nodes.len()),
+                node_labels: encode_u16s(node_labels.into_iter(), g.nodes.len()),
+                rel_types,
+                rel_ids: encode_i64s(rel_ids.iter().copied(), rel_ids.len()),
+                rel_type: encode_u16s(rel_type.iter().copied(), rel_type.len()),
+                rel_ends: encode_u32s(rel_ends.iter().copied(), rel_ends.len()),
+                positions,
+                prop_keys: prop_keys.into_iter().collect(),
+                label_prop_keys,
+            });
+        }
     } else if connect && g.nodes.len() > 1 {
         let ids: Vec<i64> = g.nodes.iter().map(|n| n.id).collect();
         if ids.len() <= CONNECT_IN_DB {
@@ -754,6 +834,61 @@ pub(crate) fn run_with_readers(
     let extra_ms = t.elapsed().as_secs_f64() * 1e3 - layout_ms;
 
     let t = Instant::now();
+    if let Some(payload) = binary_payload {
+        let meta = BinaryAnswerMeta {
+            statements: n,
+            columns: &result.header.columns,
+            rows: result.rows.iter().take(limits.table_rows).map(|row| row.iter().map(cell).collect()).collect(),
+            cell_nodes: if result.rows.iter().take(limits.table_rows).flatten().any(|v| node_id(v).is_some()) {
+                result.rows.iter().take(limits.table_rows).map(|row| row.iter().map(node_id).collect()).collect()
+            } else {
+                Vec::new()
+            },
+            row_count: result.rows.len(),
+            truncated: result.truncated(),
+            query_type: query_type(result.header.query_type),
+            stats: stats_json(&stats),
+            plan: result.plan.as_ref().map(|p| {
+                let mut lines = Vec::new();
+                plan_lines(&p.root, 0, &mut lines);
+                lines
+            }),
+            notes,
+            graph: BinaryGraphOut { truncated: g.truncated, compact: payload.meta },
+        };
+        let meta_bytes = serde_json::to_vec(&meta).map_err(|e| e.to_string())?;
+        let data_bytes = g.nodes.len() * (8 + 2)
+            + payload.rel_ids.len() * (8 + 2 + 8)
+            + payload.positions_raw.len();
+        let mut buf = Vec::with_capacity(8 + meta_bytes.len() + data_bytes);
+        buf.extend_from_slice(BINARY_GRAPH_MAGIC);
+        buf.extend_from_slice(&(meta_bytes.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&meta_bytes);
+        for node in &g.nodes {
+            buf.extend_from_slice(&node.id.to_le_bytes());
+        }
+        for label in payload.node_labels {
+            buf.extend_from_slice(&label.to_le_bytes());
+        }
+        for rid in payload.rel_ids {
+            buf.extend_from_slice(&rid.to_le_bytes());
+        }
+        for rt in payload.rel_type {
+            buf.extend_from_slice(&rt.to_le_bytes());
+        }
+        for end in payload.rel_ends {
+            buf.extend_from_slice(&end.to_le_bytes());
+        }
+        buf.extend_from_slice(&payload.positions_raw);
+        return Ok(Answer {
+            json: String::new(),
+            binary: Some(buf),
+            query_ms,
+            extra_ms,
+            layout_ms,
+            encode_ms: t.elapsed().as_secs_f64() * 1e3,
+        });
+    }
     let graph = if let Some(compact) = compact_graph {
         GraphOut { nodes: Vec::new(), rels: Vec::new(), truncated: g.truncated, compact: Some(compact) }
     } else {
@@ -791,7 +926,7 @@ pub(crate) fn run_with_readers(
         graph,
     };
     let json = serde_json::to_string(&out).map_err(|e| e.to_string())?;
-    Ok(Answer { json, query_ms, extra_ms, layout_ms, encode_ms: t.elapsed().as_secs_f64() * 1e3 })
+    Ok(Answer { json, binary: None, query_ms, extra_ms, layout_ms, encode_ms: t.elapsed().as_secs_f64() * 1e3 })
 }
 
 /// Labels and relationship types with their counts, and the totals.
@@ -1016,6 +1151,30 @@ mod tests {
         assert_eq!(BASE64_STANDARD.decode(compact["positions"].as_str().unwrap()).unwrap().len(), n * 8);
         let keys: Vec<&str> = compact["propKeys"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
         assert!(keys.contains(&"name") && keys.contains(&"age"), "{keys:?}");
+
+        // Binary BXG1 mode returns exact packed little-endian bytes matching the base64 JSON columns.
+        let bin_ans = run_with_readers(&mut c, "MATCH (n) RETURN n", &Map::new(), true, true, true, Limits::default(), &|| None, None).unwrap();
+        let bytes = bin_ans.binary.expect("expected BXG1 binary response");
+        assert_eq!(&bytes[..4], BINARY_GRAPH_MAGIC);
+        let meta_len = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+        let meta: Json = serde_json::from_slice(&bytes[8..8 + meta_len]).unwrap();
+        assert_eq!(meta["graph"]["compact"]["nodes"].as_u64().unwrap() as usize, n);
+        assert_eq!(meta["graph"]["compact"]["rels"].as_u64().unwrap() as usize, m);
+        assert_eq!(meta["graph"]["compact"]["hasPositions"].as_bool(), Some(true));
+        let expected_payload = n * 8 + n * 2 + m * 8 + m * 2 + m * 8 + n * 8;
+        assert_eq!(bytes.len(), 8 + meta_len + expected_payload);
+        let mut off = 8 + meta_len;
+        assert_eq!(&bytes[off..off + n * 8], BASE64_STANDARD.decode(compact["nodeIds"].as_str().unwrap()).unwrap().as_slice());
+        off += n * 8;
+        assert_eq!(&bytes[off..off + n * 2], BASE64_STANDARD.decode(compact["nodeLabels"].as_str().unwrap()).unwrap().as_slice());
+        off += n * 2;
+        assert_eq!(&bytes[off..off + m * 8], BASE64_STANDARD.decode(compact["relIds"].as_str().unwrap()).unwrap().as_slice());
+        off += m * 8;
+        assert_eq!(&bytes[off..off + m * 2], BASE64_STANDARD.decode(compact["relType"].as_str().unwrap()).unwrap().as_slice());
+        off += m * 2;
+        assert_eq!(&bytes[off..off + m * 8], BASE64_STANDARD.decode(compact["relEnds"].as_str().unwrap()).unwrap().as_slice());
+        off += m * 8;
+        assert_eq!(&bytes[off..off + n * 8], BASE64_STANDARD.decode(compact["positions"].as_str().unwrap()).unwrap().as_slice());
     }
 
     #[test]
@@ -1030,7 +1189,7 @@ mod tests {
         graph.with_ticket(None, |c, ticket| {
             let query = "MATCH (n) RETURN n ORDER BY id(n) DESC";
             let read = |c: &mut Connection, readers| {
-                let answer = run_with_readers(c, query, &Map::new(), true, true, Limits::default(), &|| None, readers).unwrap();
+                let answer = run_with_readers(c, query, &Map::new(), true, true, false, Limits::default(), &|| None, readers).unwrap();
                 let mut json: Json = serde_json::from_str(&answer.json).unwrap();
                 assert!(json["notes"].as_array().unwrap().is_empty());
                 let columns = json["graph"]["compact"].take();

@@ -9,7 +9,7 @@ pub fn api(route: &mut Router) {
         // relate bounds each statement itself (BOXER_QUERY_TIMEOUT) and really stops it;
         // Laravel's 30 s limit would only stop waiting.
         route.post("/cypher", handlers::cypher).middleware(Timeout::none());
-        route.post("/layout", handlers::layout).middleware(LimitBody::megabytes(42)).middleware(Timeout::none());
+        route.post("/layout", handlers::layout).middleware(LimitBody::megabytes(420)).middleware(Timeout::none());
         route.post("/stop", handlers::stop);
         route.get("/schema", handlers::schema);
     });

@@ -156,7 +156,7 @@ impl Grid {
                 }
                 let entry = self.links[at];
                 let e = entry >> 1;
-                let [x0, y0, x1, y1] = g.ends[e as usize];
+                let [x0, y0, x1, y1] = g.edge_ends(e as usize);
                 // Source owns an edge visible at both ends. Include incoming
                 // links with an offscreen source, and self-loops just once.
                 if (entry & 1 == 0 && inside(x0, y0))

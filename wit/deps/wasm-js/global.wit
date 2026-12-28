@@ -162,6 +162,19 @@ interface global {
     copy-from: func(source: list<u8>);
   }
 
+  /// Binary HTTP responses (`XMLHttpRequest.responseType = "arraybuffer"`).
+  @external-id("ArrayBuffer")
+  resource array-buffer {
+    byte-length: get() -> u32;
+  }
+
+  @external-id("Uint8Array")
+  resource uint8-array {
+    constructor(buffer: borrow<array-buffer>);
+    /// Zero-copy JS slice lifted into Wasm linear memory via ComponentCopyJSTypedArrayToMemory.
+    subarray: func(begin: u32, end: u32) -> list<u8>;
+  }
+
   resource event {
     %type: get() -> string;
     target: get() -> option<element>;
@@ -198,13 +211,18 @@ interface global {
     abort: func();
     send: func();
     status: get() -> u32;
+    response-type: get() -> string;
+    response-type: set(value: string);
     response-text: get() -> string;
+    response: get() -> array-buffer;
     get-response-header: func(name: string) -> option<string>;
     add-event-listener: func(%type: string, listener: borrow<event-listener>);
     /// Boxer addition: POST bodies for the Cypher console.
     set-request-header: func(name: string, value: string);
     @external-id("send")
     send-body: func(body: string);
+    @external-id("send")
+    send-bytes: func(body: list<u8>);
   }
 
   // Not called `performance`: the getter below already has that name, and names must be unique.

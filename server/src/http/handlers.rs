@@ -22,6 +22,9 @@ struct Statement {
     /// Allow compact columnar graph encoding above the threshold (used by the browser console).
     #[serde(default)]
     compact: bool,
+    /// Allow binary `BXG1` framing for compact graphs (`application/octet-stream`, zero Base64).
+    #[serde(default)]
+    binary: bool,
     /// A name to stop it by (`/api/stop`).
     #[serde(default)]
     run: Option<String>,
@@ -68,6 +71,7 @@ pub async fn cypher(graph: Inject<Graph>, request: Request) -> laravel::Result<R
                 &body.params,
                 body.connect,
                 body.compact,
+                body.binary,
                 Limits::default(),
                 &stopped,
                 Some((&graph, ticket)),
@@ -86,10 +90,17 @@ pub async fn cypher(graph: Inject<Graph>, request: Request) -> laravel::Result<R
                 a.encode_ms,
                 total(t)
             );
-            a.json.with_headers([
-                ("content-type", "application/json".to_string()),
-                ("server-timing", timing),
-            ])
+            if let Some(bytes) = a.binary {
+                bytes.with_headers([
+                    ("content-type", "application/octet-stream".to_string()),
+                    ("server-timing", timing),
+                ])
+            } else {
+                a.json.with_headers([
+                    ("content-type", "application/json".to_string()),
+                    ("server-timing", timing),
+                ])
+            }
         }
         Err(message) => refuse(message).with_header("server-timing", format!("total;dur={:.3}", total(t))),
     })
@@ -132,13 +143,15 @@ struct Topology<'a> {
     compact: bool,
 }
 
-fn endpoints(body: Topology<'_>) -> Option<(Vec<u32>, Vec<u32>)> {
-    use base64::prelude::*;
-    if !(1..=1_000_000).contains(&body.nodes) {
+const MAX_LAYOUT_NODES: usize = 10_000_000;
+const MAX_LAYOUT_EDGES: usize = 40_000_000;
+const BINARY_LAYOUT_MAGIC: &[u8; 4] = b"BXL1";
+
+fn unpack_endpoints(nodes: usize, bytes: &[u8]) -> Option<(Vec<u32>, Vec<u32>)> {
+    if !(1..=MAX_LAYOUT_NODES).contains(&nodes) {
         return None;
     }
-    let bytes = BASE64_STANDARD.decode(body.edges).ok()?;
-    if bytes.len() % 8 != 0 || bytes.len() / 8 > 4_000_000 {
+    if !bytes.len().is_multiple_of(8) || bytes.len() / 8 > MAX_LAYOUT_EDGES {
         return None;
     }
     let mut src = Vec::with_capacity(bytes.len() / 8);
@@ -146,13 +159,24 @@ fn endpoints(body: Topology<'_>) -> Option<(Vec<u32>, Vec<u32>)> {
     for pair in bytes.chunks_exact(8) {
         let s = u32::from_le_bytes(pair[..4].try_into().unwrap());
         let t = u32::from_le_bytes(pair[4..].try_into().unwrap());
-        if s as usize >= body.nodes || t as usize >= body.nodes {
+        if s as usize >= nodes || t as usize >= nodes {
             return None;
         }
         src.push(s);
         dst.push(t);
     }
     Some((src, dst))
+}
+
+fn endpoints(body: Topology<'_>) -> Option<(Vec<u32>, Vec<u32>)> {
+    use base64::prelude::*;
+    let bytes = BASE64_STANDARD.decode(body.edges).ok()?;
+    unpack_endpoints(body.nodes, &bytes)
+}
+
+enum LayoutReply {
+    Json(String),
+    Binary(Vec<u8>),
 }
 
 struct CancelLayout(Arc<AtomicBool>);
@@ -182,15 +206,28 @@ pub async fn layout(request: Request) -> laravel::Result<Response> {
     let slot = LayoutSlot;
     let cancel = CancelLayout(Arc::new(AtomicBool::new(false)));
     let stopped = cancel.0.clone();
+    let is_binary = request
+        .header("content-type")
+        .is_some_and(|t| t.starts_with("application/octet-stream"));
     let raw = request.content().cloned();
     drop(request);
     let result = laravel::task::spawn_blocking(move || {
         let _slot = slot;
         let raw = raw?;
-        let body: Topology = serde_json::from_slice(&raw).ok()?;
-        let n = body.nodes;
-        let compact = body.compact;
-        let (src, dst) = endpoints(body)?;
+        let (n, compact, src, dst) = if is_binary {
+            if raw.len() < 8 || &raw[..4] != BINARY_LAYOUT_MAGIC {
+                return None;
+            }
+            let n = u32::from_le_bytes(raw[4..8].try_into().unwrap()) as usize;
+            let (src, dst) = unpack_endpoints(n, &raw[8..])?;
+            (n, true, src, dst)
+        } else {
+            let body: Topology = serde_json::from_slice(&raw).ok()?;
+            let n = body.nodes;
+            let compact = body.compact;
+            let (src, dst) = endpoints(body)?;
+            (n, compact, src, dst)
+        };
         drop(raw);
         if stopped.load(Ordering::Relaxed) {
             return None;
@@ -203,15 +240,22 @@ pub async fn layout(request: Request) -> laravel::Result<Response> {
             }
             sim.step();
         }
-        if compact {
-            serde_json::to_string(&cypher::encode_f32_pairs(&sim.x, &sim.y)).ok()
+        if is_binary {
+            let mut out = Vec::with_capacity(sim.x.len() * 8);
+            cypher::encode_f32_pairs_raw(&sim.x, &sim.y, &mut out);
+            Some(LayoutReply::Binary(out))
+        } else if compact {
+            serde_json::to_string(&cypher::encode_f32_pairs(&sim.x, &sim.y))
+                .ok()
+                .map(LayoutReply::Json)
         } else {
-            serde_json::to_string(&(sim.x, sim.y)).ok()
+            serde_json::to_string(&(sim.x, sim.y)).ok().map(LayoutReply::Json)
         }
     })
     .await?;
     Ok(match result {
-        Some(json) => json.with_header("content-type", "application/json"),
+        Some(LayoutReply::Binary(bytes)) => bytes.with_header("content-type", "application/octet-stream"),
+        Some(LayoutReply::Json(json)) => json.with_header("content-type", "application/json"),
         None => refuse("Invalid layout input"),
     })
 }

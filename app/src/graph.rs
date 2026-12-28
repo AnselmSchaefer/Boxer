@@ -37,10 +37,10 @@ pub struct Graph {
     pub y: Vec<f64>,
     pub src: Vec<u32>,
     pub dst: Vec<u32>,
-    /// Both endpoints of every edge (x0, y0, x1, y1), refreshed whenever positions change. The
-    /// renderer streams through these instead of looking up x[dst], y[dst] at random: at 1M
-    /// nodes those lookups are cache misses and cost more than drawing the line.
-    pub ends: Vec<[f64; 4]>,
+    /// Both endpoints of every edge (x0, y0, x1, y1) in f32 (16 bytes/edge instead of 32),
+    /// refreshed whenever positions change. Streaming these avoids random x[dst]/y[dst] cache
+    /// misses while keeping 10M-node edge buffers comfortably inside 32-bit Wasm linear memory.
+    pub ends: Vec<[f32; 4]>,
     /// Changes whenever anything the edge layer depends on changes (positions, edge classes),
     /// unique across graphs, so the renderer can reuse its edge layer for node-only changes.
     pub edge_version: u64,
@@ -75,8 +75,14 @@ impl Graph {
         self.ends.clear();
         self.ends.extend(self.src.iter().zip(&self.dst).map(|(&s, &t)| {
             let (s, t) = (s as usize, t as usize);
-            [x[s], y[s], x[t], y[t]]
+            [x[s] as f32, y[s] as f32, x[t] as f32, y[t] as f32]
         }));
+    }
+
+    #[inline(always)]
+    pub fn edge_ends(&self, e: usize) -> [f64; 4] {
+        let [x0, y0, x1, y1] = self.ends[e];
+        [x0 as f64, y0 as f64, x1 as f64, y1 as f64]
     }
 
     pub fn all_straight(&self) -> bool {
@@ -85,7 +91,7 @@ impl Graph {
 
     pub fn shape(&self, e: usize) -> Shape {
         let Some(&bend) = self.bend.get(e) else { return Shape::Line };
-        let [x0, y0, x1, y1] = self.ends[e];
+        let [x0, y0, x1, y1] = self.edge_ends(e);
         if self.src[e] == self.dst[e] {
             let r = 6.0 + 3.5 * bend as f64;
             return Shape::Loop(x0, y0 - 0.8 * NODE_RADIUS - r, r);
@@ -103,7 +109,7 @@ impl Graph {
     /// The points of an edge that is not a straight line, as a polyline.
     pub fn polyline(&self, e: usize, out: &mut Vec<(f64, f64)>) {
         const STEPS: usize = 14;
-        let [x0, y0, x1, y1] = self.ends[e];
+        let [x0, y0, x1, y1] = self.edge_ends(e);
         out.clear();
         let t = |i: usize| i as f64 / STEPS as f64;
         match self.shape(e) {
@@ -121,7 +127,7 @@ impl Graph {
 
     /// The middle of an edge, where its caption goes.
     pub fn middle(&self, e: usize) -> (f64, f64) {
-        let [x0, y0, x1, y1] = self.ends[e];
+        let [x0, y0, x1, y1] = self.edge_ends(e);
         let (mx, my) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0);
         match self.shape(e) {
             Shape::Line => (mx, my),
@@ -138,6 +144,7 @@ impl Graph {
             if self.class[self.n + e] & HIDDEN != 0 {
                 continue;
             }
+            let (x0, y0, x1, y1) = (x0 as f64, y0 as f64, x1 as f64, y1 as f64);
             let d = if self.all_straight() || self.shape(e) == Shape::Line {
                 if x < x0.min(x1) - reach || x > x0.max(x1) + reach || y < y0.min(y1) - reach || y > y0.max(y1) + reach {
                     continue;

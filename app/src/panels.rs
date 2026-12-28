@@ -187,7 +187,7 @@ impl App {
 
     /// Shows a node of the table in the graph.
     pub fn show_node(&mut self, id: i64) {
-        if let Some(&i) = self.data.index.get(&id) {
+        if let Some(i) = self.data.lookup(id) {
             self.show("graph");
             self.center(i as usize);
             self.inspect(Some(Pick::Node(i as usize)));
@@ -565,6 +565,13 @@ impl App {
 
     /// Remembers property names for the editor to offer.
     pub fn learn(&mut self, g: &wire::Graph) {
+        if let Some(b) = &g.binary {
+            self.known.properties.extend(b.prop_keys.iter().cloned());
+            for keys in b.label_prop_keys.values() {
+                self.known.properties.extend(keys.iter().cloned());
+            }
+            return;
+        }
         if let Some(c) = &g.compact {
             self.known.properties.extend(c.prop_keys.iter().cloned());
             for keys in c.label_prop_keys.values() {

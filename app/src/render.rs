@@ -20,12 +20,15 @@ const LINK_INK: f64 = 0.35;
 
 /// Base opacity factor and bounding-box area from the graph's edge ink (independent of zoom `k`).
 fn link_ink_stats(g: &Graph) -> (f64, f64) {
+    let stride = if g.ends.len() > 1_250_000 { (g.ends.len() / 1_250_000).max(1) } else { 1 };
     let (mut ink, mut x, mut y) = (0.0, (f64::MAX, f64::MIN), (f64::MAX, f64::MIN));
-    for &[x0, y0, x1, y1] in &g.ends {
+    for &[x0, y0, x1, y1] in g.ends.iter().step_by(stride) {
+        let (x0, y0, x1, y1) = (x0 as f64, y0 as f64, x1 as f64, y1 as f64);
         ink += ((x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0)).sqrt() * LINK_WIDTH;
         x = (x.0.min(x0).min(x1), x.1.max(x0).max(x1));
         y = (y.0.min(y0).min(y1), y.1.max(y0).max(y1));
     }
+    ink *= stride as f64;
     let area = ((x.1 - x.0) * (y.1 - y.0)).max(1.0);
     (LINK_INK * area / ink.max(1.0), area)
 }
@@ -209,6 +212,35 @@ impl Frame {
         }
         if grid.is_some_and(|grid| grid.view_nodes(bounds, limit, &mut nodes)) {
             self.draw_nodes::<MOVING>(g, k, ox, oy, nodes.iter().map(|&id| id as usize));
+        } else if MOVING && g.n > 200_000 {
+            // Wide gesture on very large graphs: stride dots so 1x zoom/pan previews stay interactive.
+            let stride = (g.n / 150_000).max(1);
+            let selected = match g.selected {
+                Some(Pick::Node(i)) => Some(i),
+                _ => None,
+            };
+            self.draw_nodes::<MOVING>(
+                g,
+                k,
+                ox,
+                oy,
+                (0..g.n).step_by(stride).chain(selected.into_iter().filter(|&i| i % stride != 0)),
+            );
+        } else if !MOVING && g.n > 1_000_000 {
+            // Above 1M nodes, a full 1x overview oversamples every pixel many times; stride to ~1M
+            // evenly spaced nodes while keeping <=1M graphs bit-for-bit exact and zoomed views exact.
+            let stride = (g.n / 1_000_000).max(1);
+            let selected = match g.selected {
+                Some(Pick::Node(i)) => Some(i),
+                _ => None,
+            };
+            self.draw_nodes::<MOVING>(
+                g,
+                k,
+                ox,
+                oy,
+                (0..g.n).step_by(stride).chain(selected.into_iter().filter(|&i| i % stride != 0)),
+            );
         } else {
             self.draw_nodes::<MOVING>(g, k, ox, oy, 0..g.n);
         }
@@ -248,7 +280,7 @@ impl Frame {
         let (vx0, vy0) = (-ox * inv_k - margin, -oy * inv_k - margin);
         let (vx1, vy1) = ((self.w as f64 - ox) * inv_k + margin, (self.h as f64 - oy) * inv_k + margin);
         let dense_large = g.ends.len() > 10_000;
-        let (mut local_solid, flyover_solid) = if g.ends.len() > 1_000 {
+        let (mut local_solid, mut flyover_solid) = if g.ends.len() > 1_000 {
             let (base, graph_area) = match self.ink_cache {
                 Some((ver, b, a)) if ver == g.edge_version => (b, a),
                 _ => {
@@ -315,8 +347,22 @@ impl Frame {
             }
         }
         let full = if MOVING || indexed { 0 } else { g.ends.len() };
-        for e in (0..full).chain(local.iter().map(|&e| e as usize)) {
-            let [x0, y0, x1, y1] = g.ends[e];
+        let overview_stride = if full > 1_250_000 { (full / 1_250_000).max(1) } else { 1 };
+        if overview_stride > 1 {
+            sample_width = width.max((width * overview_stride as f64).min(0.18));
+            let boost = overview_stride as f64 * width / sample_width;
+            local_solid = (local_solid * boost).min(1.0);
+            flyover_solid = (flyover_solid * boost).min(1.0);
+            if let Some(pick) = g.selected {
+                match pick {
+                    Pick::Node(i) => local.extend(g.incident(i).iter().copied().filter(|&e| (e as usize) % overview_stride != 0)),
+                    Pick::Edge(e) if e % overview_stride != 0 => local.push(e as u32),
+                    _ => {}
+                }
+            }
+        }
+        for e in (0..full).step_by(overview_stride).chain(local.iter().map(|&e| e as usize)) {
+            let [x0, y0, x1, y1] = g.edge_ends(e);
             let class = g.class[n + e];
             if class & HIDDEN != 0 {
                 continue;
@@ -370,6 +416,7 @@ impl Frame {
                 if class & HIDDEN != 0 {
                     continue;
                 }
+                let (x0, y0, x1, y1) = (x0 as f64, y0 as f64, x1 as f64, y1 as f64);
                 // Where the link comes from, as seen from its target.
                 let (fx, fy) = match g.shape(e) {
                     Shape::Line => (x0, y0),
