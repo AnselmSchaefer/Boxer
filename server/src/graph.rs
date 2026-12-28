@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use laravel::config::Section;
-use relate::{AccessMode, Connection, Database, Value};
+use relate::{AccessMode, Connection, Database, OpenOptions, Value};
 
 use crate::running::{Running, Ticket};
 use crate::sample;
@@ -64,7 +64,15 @@ impl Graph {
         {
             std::fs::create_dir_all(parent)?;
         }
-        let db = Database::open(&config.db)?;
+        let db = Database::open_with(
+            &config.db,
+            OpenOptions {
+                // Boxer enforces process-level memory limits via `BOXER_QUERY_MEMORY`; disabling
+                // relate's 256 MiB per-value cap allows large `LIMIT 1000000+` queries to complete.
+                expression_memory_limit: Some(0),
+                ..OpenOptions::default()
+            },
+        )?;
         let mut c = db.connect()?;
         let mut nodes = count(&mut c, "MATCH (n) RETURN count(n)")?;
         if nodes == 0 && config.sample > 0 {
