@@ -4,6 +4,7 @@
 use crate::app::{App, Expand, with_app};
 use crate::graph::{PINNED, Pick};
 use crate::host::{self, El};
+use crate::ui::{Hidden, Tab};
 use crate::wire::{self, count, cypher_name, thousands};
 use polder_runtime::DomElement;
 use serde::{Deserialize, Serialize};
@@ -91,7 +92,54 @@ fn css(color: u32) -> String {
     format!("#{color:06x}")
 }
 
+/// Keep the legend mounted while changing visibility or choosing a caption.
+/// A label has a slot for its caption choices, a relationship type does not.
+pub struct LegendRow {
+    name: String,
+    row: El,
+    eye: El,
+    choices: Option<El>,
+    off: bool,
+}
+
+impl LegendRow {
+    fn sync(&mut self, hidden: &Hidden) {
+        let names = if self.choices.is_some() { &hidden.labels } else { &hidden.types };
+        let off = names.contains(&self.name);
+        if self.off != off {
+            self.off = off;
+            self.row.set_class(if off { "legend off" } else { "legend" });
+            self.eye.set_text(if off { "show" } else { "hide" });
+        }
+    }
+}
+
 // ---------- the table ----------
+
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+pub enum Sort {
+    #[default]
+    Original,
+    Ascending(usize),
+    Descending(usize),
+}
+
+impl Sort {
+    pub fn next(self, column: usize) -> Self {
+        match self {
+            Self::Ascending(c) if c == column => Self::Descending(c),
+            Self::Descending(c) if c == column => Self::Original,
+            _ => Self::Ascending(column),
+        }
+    }
+}
+
+struct TableView {
+    root: El,
+    headers: Vec<El>,
+    /// Keyed by the original result index, even for duplicate values.
+    rows: Vec<El>,
+}
 
 /// The rows as the server sent them, and the order they are shown in.
 #[derive(Default)]
@@ -102,30 +150,35 @@ pub struct Table {
     /// Rows in the whole result; the server sends only the first of them.
     total: usize,
     order: Vec<usize>,
-    /// Column, and whether from large to small.
-    sorted: Option<(usize, bool)>,
+    view: Option<TableView>,
 }
 
 impl Table {
     pub fn new(columns: Vec<String>, rows: Vec<Vec<String>>, nodes: Vec<Vec<Option<i64>>>, total: usize) -> Table {
         let order = (0..rows.len()).collect();
-        Table { columns, rows, nodes, total, order, sorted: None }
+        Table { columns, rows, nodes, total, order, view: None }
     }
 
-    /// First up, then down, then as the query returned them.
-    fn sort(&mut self, column: usize) {
-        self.sorted = match self.sorted {
-            Some((c, false)) if c == column => Some((c, true)),
-            Some((c, true)) if c == column => None,
-            _ => Some((column, false)),
-        };
-        self.order.sort_unstable();
-        if let Some((c, down)) = self.sorted {
+    pub fn sort(&mut self, sort: Sort) {
+        self.order.iter_mut().enumerate().for_each(|(i, r)| *r = i);
+        if let Sort::Ascending(c) | Sort::Descending(c) = sort {
             let rows = &self.rows;
             self.order.sort_by(|&a, &b| {
                 let o = wire::compare(&rows[a][c], &rows[b][c]);
-                if down { o.reverse() } else { o }
+                if sort == Sort::Descending(c) { o.reverse() } else { o }
             });
+        }
+        let Some(view) = &self.view else { return };
+        for (i, header) in view.headers.iter().enumerate() {
+            let mark = match sort {
+                Sort::Ascending(c) if c == i => " ↑",
+                Sort::Descending(c) if c == i => " ↓",
+                _ => "",
+            };
+            header.set_text(&format!("{}{mark}", self.columns[i]));
+        }
+        for &r in &self.order {
+            view.root.append_child(&view.rows[r]);
         }
     }
 
@@ -136,12 +189,8 @@ impl Table {
 }
 
 impl App {
-    pub fn sort_table(&mut self, column: usize) {
-        self.table.sort(column);
-        self.fill_table();
-    }
-
-    pub fn fill_table(&self) {
+    pub fn fill_table(&mut self) {
+        self.ui.sort.set(Sort::Original);
         let (out, t) = (&self.out.table, &self.table);
         out.0.replace_children();
         if t.columns.is_empty() {
@@ -150,19 +199,18 @@ impl App {
         }
         let table = self.el("table", "", "");
         let head = self.el("tr", "", "");
+        let mut headers = Vec::with_capacity(t.columns.len());
+        let mut rows = Vec::with_capacity(t.rows.len());
         for (i, c) in t.columns.iter().enumerate() {
             let th = self.el("th", "", "");
-            let mark = match t.sorted {
-                Some((s, down)) if s == i => if down { " ↓" } else { " ↑" },
-                _ => "",
-            };
-            let b = self.button("sort", &format!("{c}{mark}"), "data-sort", &i.to_string());
+            let b = self.button("sort", c, "data-sort", &i.to_string());
             b.set_attr("title", "Sort by this column");
             th.append_child(&b);
+            headers.push(b);
             head.append_child(&th);
         }
         table.append_child(&head);
-        for &r in &t.order {
+        for r in 0..t.rows.len() {
             let tr = self.el("tr", "", "");
             for (i, cell) in t.rows[r].iter().enumerate() {
                 match t.nodes.get(r).and_then(|n| n[i]) {
@@ -177,18 +225,20 @@ impl App {
                 }
             }
             table.append_child(&tr);
+            rows.push(tr);
         }
         out.append_child(&table);
         if t.rows.len() < t.total {
             let text = format!("The first {} of {}.", thousands(t.rows.len()), count(t.total, "row"));
             out.append_child(&self.el("p", "muted", &text));
         }
+        self.table.view = Some(TableView { root: table, headers, rows });
     }
 
     /// Shows a node of the table in the graph.
     pub fn show_node(&mut self, id: i64) {
         if let Some(i) = self.data.lookup(id) {
-            self.show("graph");
+            self.show(Tab::Graph);
             self.center(i as usize);
             self.inspect(Some(Pick::Node(i as usize)));
         }
@@ -222,6 +272,11 @@ impl App {
             Pick::Node(i) => i < self.g.n,
             Pick::Edge(e) => e < self.data.rel_count(),
         });
+        // Expansion and pin changes can refresh the same index with new details.
+        self.ui.selection.set_force(pick);
+    }
+
+    pub fn render_inspector(&mut self, pick: Option<Pick>) {
         self.g.select(pick);
         self.report("selected", match pick {
             None => "-1".to_string(),
@@ -229,6 +284,7 @@ impl App {
             Some(Pick::Edge(e)) => format!("edge {e}"),
         });
         self.request_frame();
+        self.legend_rows.clear();
         self.out.inspector.0.replace_children();
         match pick {
             None => self.legend(),
@@ -249,7 +305,7 @@ impl App {
         kinds.sort_by_key(|&(n, _)| std::cmp::Reverse(n));
         to.append_child(&self.el("h3", "", "Nodes"));
         for (n, label) in kinds {
-            let off = self.hidden_labels.contains(label);
+            let off = self.ui.hidden.with_untracked(|h| h.labels.contains(label));
             let row = self.el("div", if off { "legend off" } else { "legend" }, "");
             let color = css(self.styles.color(label));
             if label.is_empty() {
@@ -269,11 +325,12 @@ impl App {
                 row.append_child(&name);
             }
             row.append_child(&self.el("small", "", &thousands(n)));
-            row.append_child(&self.button("eye", if off { "show" } else { "hide" }, "data-hide-label", label));
+            let eye = self.button("eye", if off { "show" } else { "hide" }, "data-hide-label", label);
+            row.append_child(&eye);
             to.append_child(&row);
-            if self.styling.as_ref() == Some(label) {
-                to.append_child(&self.caption_choice(label));
-            }
+            let slot = self.el("div", "", "");
+            to.append_child(&slot);
+            self.legend_rows.push(LegendRow { name: label.clone(), row, eye, choices: Some(slot), off });
         }
         let mut type_counts = vec![0usize; self.data.rel_types.len()];
         self.data.rel_type.iter().for_each(|&t| type_counts[t as usize] += 1);
@@ -289,18 +346,43 @@ impl App {
             to.append_child(&self.el("h3", "", "Relationships"));
         }
         for (t, n) in types {
-            let off = self.hidden_types.contains(t);
+            let off = self.ui.hidden.with_untracked(|h| h.types.contains(t));
             let row = self.el("div", if off { "legend off" } else { "legend" }, "");
             row.append_child(&self.el("span", "name", t));
             row.append_child(&self.el("small", "", &thousands(n)));
-            row.append_child(&self.button("eye", if off { "show" } else { "hide" }, "data-hide-type", t));
+            let eye = self.button("eye", if off { "show" } else { "hide" }, "data-hide-type", t);
+            row.append_child(&eye);
             to.append_child(&row);
+            self.legend_rows.push(LegendRow { name: t.into(), row, eye, choices: None, off });
         }
+        self.show_choices(self.ui.styling.get_untracked().as_deref());
         for hint in [
             "Click a node or relationship for its details. Double-click a node to load its neighbours. Drag a node to pin it, drag the background to move, scroll to zoom.",
             "Keys, with the graph focused: arrows, + and −, 0 to fit, Enter to load neighbours, Delete to take a node out, Esc.",
         ] {
             to.append_child(&self.el("p", "muted", hint));
+        }
+    }
+
+    pub fn update_visibility(&mut self) {
+        self.ui.hidden.with(|hidden| {
+            for row in &mut self.legend_rows {
+                row.sync(hidden);
+            }
+        });
+        if self.g.n != 0 {
+            self.apply_hidden();
+        }
+    }
+
+    pub fn show_choices(&self, label: Option<&str>) {
+        for row in &self.legend_rows {
+            if let Some(slot) = &row.choices {
+                slot.0.replace_children();
+                if Some(row.name.as_str()) == label {
+                    slot.append_child(&self.caption_choice(&row.name));
+                }
+            }
         }
     }
 
@@ -532,24 +614,26 @@ impl App {
             let out = value("data-out").as_deref() == Some("1");
             self.expand(i, if kind.is_empty() { Expand::All } else { Expand::Type { kind, out } });
         } else if let Some(label) = value("data-style") {
-            self.styling = if self.styling.as_ref() == Some(&label) { None } else { Some(label) };
-            self.inspect(None);
-        } else if let (Some(choice), Some(label)) = (value("data-caption"), self.styling.clone()) {
+            self.ui.styling.update(|current| {
+                *current = (current.as_ref() != Some(&label)).then_some(label);
+            });
+        } else if let (Some(choice), Some(label)) = (value("data-caption"), self.ui.styling.get_untracked()) {
             self.styles.change(&label, |s| s.caption = Some(choice).filter(|c| !c.is_empty()));
             self.data.captions.clear();
-            self.inspect(None);
+            self.ui.styling.set_force(Some(label));
+            self.request_frame();
         } else if let Some(label) = value("data-hide-label") {
-            if !self.hidden_labels.remove(&label) {
-                self.hidden_labels.insert(label);
-            }
-            self.apply_hidden();
-            self.inspect(None);
+            self.ui.hidden.update(|h| {
+                if !h.labels.remove(&label) {
+                    h.labels.insert(label);
+                }
+            });
         } else if let Some(kind) = value("data-hide-type") {
-            if !self.hidden_types.remove(&kind) {
-                self.hidden_types.insert(kind);
-            }
-            self.apply_hidden();
-            self.inspect(None);
+            self.ui.hidden.update(|h| {
+                if !h.types.remove(&kind) {
+                    h.types.insert(kind);
+                }
+            });
         }
     }
 
@@ -640,11 +724,13 @@ mod tests {
         let rows = ["9", "10", "x"].map(|c| vec![c.to_string()]).to_vec();
         let mut t = Table::new(vec!["c".into()], rows, Vec::new(), 3);
         let mut seen = Vec::new();
+        let mut sort = Sort::Original;
         for _ in 0..3 {
-            t.sort(0);
+            sort = sort.next(0);
+            t.sort(sort);
             seen.push(t.csv().replace("\r\n", " "));
         }
         assert_eq!(seen, ["c 9 10 x ", "c x 10 9 ", "c 9 10 x "]);
-        assert_eq!(t.sorted, None);
+        assert_eq!(sort, Sort::Original);
     }
 }

@@ -2,6 +2,7 @@
 //! server runs the statement on relate; this component decodes the answer, lays it out and draws
 //! it, without any JavaScript.
 //!
+//! - `ui.rs`: Polder signals and the effects that update controls and panels
 //! - `app.rs`: the page's state, and the way of a statement from Run to the finished picture
 //! - `scene.rs`: the picture: layout from frame to frame, captions, pointer and keys
 //! - `panels.rs`: legend, details, table, downloads, sidebar
@@ -28,11 +29,14 @@ mod panels;
 pub mod render;
 mod scene;
 pub mod syntax;
+mod ui;
 pub mod wire;
 
 use app::{App, Out, with_app};
 use polder_macros::view;
-use polder_runtime::Signal;
+use polder_runtime::{Signal, ViewScope};
+use std::cell::OnceCell;
+use ui::{Tab, Ui};
 
 /// Relationships first: the first nodes of a database are often all of one kind and unconnected.
 const FIRST_QUERY: &str = "MATCH p = ()-[r]->() RETURN p LIMIT 200";
@@ -84,14 +88,15 @@ fn load_schema(first: bool) {
     });
 }
 
-fn boot() {
+fn boot() -> ViewScope<host::El> {
     let dom = host::BrowserDom::new();
     let connect = Signal::new(true);
-    let (main, result, plot, canvas, message, summary, timing, table, plan, inspector);
-    let (database, labels, types, indexes, history, query, paint, suggest, pause, find, zoom_mode, downloads);
+    let ui = Ui::new(host::stored("boxer.zoom").as_deref() == Some("fast"), editor::load_history());
+    let (main, result, plot, canvas, message, table, plan, inspector);
+    let (database, labels, types, indexes, history, query, paint, suggest, find, zoom_mode, downloads);
 
-    let scope = view!(&dom, {
-        <main data-running="off" node_ref={main}>
+    let mut scope = view!(&dom, {
+        <main node_ref={main}>
             <header>
                 <h1>"Boxer"</h1>
                 <span id="database" class="muted" node_ref={database}></span>
@@ -123,12 +128,12 @@ fn boot() {
                     </div>
                 </div>
                 <div id="message" role="status" node_ref={message}></div>
-                <div id="result" data-tab="graph" data-moving="off" node_ref={result}>
+                <div id="result" node_ref={result}>
                     <div class="bar">
-                        <button id="tab-graph" type="button" on:click={move || { with_app(|a| a.show("graph")); }}>"Graph"</button>
-                        <button id="tab-table" type="button" on:click={move || { with_app(|a| a.show("table")); }}>"Table"</button>
-                        <button id="tab-plan" type="button" on:click={move || { with_app(|a| a.show("plan")); }}>"Plan"</button>
-                        <span id="summary" node_ref={summary}></span>
+                        <button id="tab-graph" type="button" on:click={move || { with_app(|a| a.show(Tab::Graph)); }}>"Graph"</button>
+                        <button id="tab-table" type="button" on:click={move || { with_app(|a| a.show(Tab::Table)); }}>"Table"</button>
+                        <button id="tab-plan" type="button" on:click={move || { with_app(|a| a.show(Tab::Plan)); }}>"Plan"</button>
+                        <span id="summary">{ui.summary}</span>
                         <span id="downloads" node_ref={downloads}>
                             "Save as "
                             <a href="#" download="boxer.png" data-download="png">"PNG"</a>
@@ -143,17 +148,17 @@ fn boot() {
                             </div>
                             <div id="tools">
                                 <input id="find" type="search" placeholder="Find a node" aria-label="Find a node" node_ref={find} />
-                                <button id="zoom-mode" type="button" title="Crisp redraws nodes and their local links while scrolling, sampling crowded areas. Fast scales the previous frame. Both restore full detail after scrolling." node_ref={zoom_mode} on:click={move || { with_app(App::toggle_zoom_mode); }}>"Zoom: crisp"</button>
+                                <button id="zoom-mode" type="button" title="Crisp redraws nodes and their local links while scrolling, sampling crowded areas. Fast scales the previous frame. Both restore full detail after scrolling." node_ref={zoom_mode} on:click={move || { with_app(App::toggle_zoom_mode); }}>{move || ui.zoom_label()}</button>
                                 <button id="fit" type="button" on:click={move || { with_app(|a| a.refit()); }}>"Fit"</button>
                                 <button id="rearrange" type="button" on:click={move || { with_app(|a| a.rearrange()); }}>"Rearrange"</button>
-                                <button id="pause" type="button" node_ref={pause} on:click={move || { with_app(|a| a.toggle_pause()); }}>"Pause layout"</button>
+                                <button id="pause" type="button" on:click={move || { with_app(|a| a.toggle_pause()); }}>{move || ui.pause_label()}</button>
                             </div>
                         </div>
                         <div id="inspector" node_ref={inspector}></div>
                     </div>
                     <div id="table" node_ref={table}></div>
                     <pre id="plan" node_ref={plan}></pre>
-                    <div id="timing" class="muted" title={host::BOOT_LABEL} node_ref={timing}></div>
+                    <div id="timing" class="muted" title={host::BOOT_LABEL}>{ui.timing}</div>
                 </div>
             </section>
         </main>
@@ -161,12 +166,8 @@ fn boot() {
     dom.mount_body(&scope.root);
     let out = Out {
         main: main.expect("main"),
-        result: result.expect("result"),
         plot: plot.expect("plot"),
         canvas: canvas.expect("canvas"),
-        message: message.expect("message"),
-        summary: summary.expect("summary"),
-        timing: timing.expect("timing"),
         table: table.expect("table"),
         plan: plan.expect("plan"),
         inspector: inspector.expect("inspector"),
@@ -178,9 +179,7 @@ fn boot() {
         query: query.expect("query"),
         paint: paint.expect("paint"),
         suggest: suggest.expect("suggest"),
-        pause: pause.expect("pause"),
         find: find.expect("find"),
-        zoom_mode: zoom_mode.expect("zoom_mode"),
     };
     let (canvas, plot, query, table, inspector) =
         (out.canvas.clone(), out.plot.clone(), out.query.clone(), out.table.clone(), out.inspector.clone());
@@ -191,11 +190,8 @@ fn boot() {
     host::on_frame(|_| {
         with_app(App::on_frame);
     });
-    app::start(App::new(dom, out, screen, panels::Styles::load(), editor::load_history()));
-    with_app(|a| {
-        a.fill_history();
-        a.sync_zoom_mode();
-    });
+    app::start(App::new(dom, out, screen, panels::Styles::load(), ui));
+    ui.bind(&mut scope, result.expect("result"), message.expect("message"), zoom_mode.expect("zoom_mode"));
     load_schema(true);
 
     // ---------- the editor ----------
@@ -242,9 +238,9 @@ fn boot() {
             }
         });
     }
-    host::on_event(&table, "click", |e| {
+    host::on_event(&table, "click", move |e| {
         if let Some(c) = clicked(e, "data-sort").and_then(|c| c.parse().ok()) {
-            with_app(|a| a.sort_table(c));
+            ui.sort.update(|sort| *sort = sort.next(c));
         } else if let Some(id) = clicked(e, "data-show").and_then(|c| c.parse().ok()) {
             with_app(|a| a.show_node(id));
         }
@@ -308,14 +304,22 @@ fn boot() {
     });
 
     host::log("[boxer] mounted");
-    std::mem::forget(scope);
+    scope
+}
+
+// The console owns one root view for the lifetime of the browser component.
+// Replacing a result never mounts another set of bindings or listeners.
+thread_local! {
+    static PAGE: OnceCell<ViewScope<host::El>> = const { OnceCell::new() };
 }
 
 struct Component;
 
 impl Guest for Component {
     fn init() {
-        boot();
+        PAGE.with(|page| {
+            page.get_or_init(boot);
+        });
     }
 }
 

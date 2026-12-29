@@ -250,6 +250,23 @@ connections are somewhat slower. Medians of five runs, Run → visible, on a bus
 Transfer is 0.4 s of the last column with compression and 2.4 s without. Firefox accepts only gzip
 from a remote server over plain HTTP; zstd needs HTTPS (or `localhost`).
 
+## Console state
+
+Boxer mounts one Polder view for the page. [Ui](app/src/ui.rs) holds the query state, active
+tab, pause and zoom controls, selection, legend filters, table sort order and history.
+The query state supplies both the Run / Stop controls and the summary. A new result resets
+the pause signal, so the button and simulation always agree.
+
+Use `with_app` for commands that change the graph and UI together. It batches signal writes
+until the command releases its mutable borrow of the app. The selection effect can then
+update the graph highlight and inspector together. Sorting moves existing table rows by
+their original index, and hiding a label updates its legend control in place.
+
+Cytoscapers owns the graph columns, spatial index, simulation and pixels. The animation
+loop reads pause and zoom settings without subscribing to them. Graph size does not
+determine the number of reactive bindings. The Firefox test checks Polder's active
+signal and effect counts on `#plot` across small and large results.
+
 ## Layout
 
 | Path | What |
@@ -261,6 +278,7 @@ from a remote server over plain HTTP; zstd needs HTTPS (or `localhost`).
 | `server/tests/http.rs` | the API through Laravel's whole pipeline |
 | `server/src/running.rs` | what is running now; stopping it by request, disconnect or memory |
 | `app/src/lib.rs`, `app.rs` | the page and its events; a statement's way from Run to the picture |
+| `app/src/ui.rs` | Polder signals, derived summary and effects for controls and panels |
 | `app/src/scene.rs` | the picture: layout over time, captions, pointer and keys |
 | `app/src/panels.rs` | legend and styles, details, table, downloads, sidebar |
 | `app/src/{editor,syntax}.rs` | the editor; colours and completions |

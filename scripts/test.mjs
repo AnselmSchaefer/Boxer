@@ -58,6 +58,7 @@ try {
   await plot(`d.queries === "1"`);
   await finished();
   d = await data();
+  const { signals, effects } = d;
   check(d.nodes === "6" && d.edges === "7" && await tab() === "graph", `Ctrl+Enter runs it: ${await text("summary")}`);
   await until(`document.querySelectorAll("#labels button").length === 3`);
   check((await text("labels")).includes("Person3") && (await text("types")).includes("WORKS_ON3"), "the sidebar lists the new labels and types");
@@ -108,10 +109,14 @@ try {
   check(await tab() === "table" && (await text("table")) === "namen.roleAdaEngineer", "values become a table, with parameters");
   await run("UNWIND [10, 9, 100, 'b', 'A'] AS x RETURN x");
   const column = () => evaluate(`[...document.querySelectorAll("#table td")].map((c) => c.textContent).join(" ")`);
+  await evaluate(`void (window.firstCell = document.querySelector("#table td"))`);
   await click("#table .sort");
   const rising = await column();
   await click("#table .sort");
   check(rising === "9 10 100 A b" && await column() === "b A 100 10 9", "the table sorts by column, up and down");
+  check(await evaluate(`window.firstCell === document.querySelectorAll("#table td")[3]`), "sorting moves existing result rows");
+  await click("#table .sort");
+  check(await column() === "10 9 100 b A" && await text("table") === "x109100bA", "third click restores original rows and heading");
   await run("RETURN '<img src=x onerror=alert(1)>' AS html");
   check((await text("table")).includes("<img") && await count("#table img") === 0, "text from the database stays text");
   await run("EXPLAIN MATCH (n:Person) RETURN n");
@@ -134,9 +139,17 @@ try {
   await until(`document.querySelector("main").dataset.running === "on"`);
   await click("#run");
   check((await text("message")).includes("still running"), "one statement at a time");
+  check(await text("summary") === "Running …", "a rejected second run leaves the query running");
   const t = performance.now();
-  await click("#stop");
+  const stopping = await evaluate(`(() => {
+    document.getElementById("stop").click();
+    return document.querySelector("main").dataset.running === "on" &&
+      document.getElementById("summary").textContent === "Stopping …";
+  })()`);
+  check(stopping, "Stop keeps the query active until the response");
   await finished();
+  check(await evaluate(`document.querySelector("main").dataset.running === "off"`) &&
+    (await text("summary")).includes("previous result"), "failed queries restore Run and keep the result");
   check((await text("message")) === "Stopped.", `Stop ends a long statement after ${(performance.now() - t).toFixed(0)} ms`);
   await run("MATCH (n:Slow) DELETE n");
 
@@ -223,6 +236,7 @@ try {
   await new Promise((r) => setTimeout(r, 100));
   const person = await pixels([1, 2, 3]);
   check(person > 100, `a label's colour can be chosen (${person} pixels)`);
+  await evaluate(`void (window.personEye = document.querySelector('[data-hide-label="Person"]'))`);
   await press("inspector", "Person");
   await press("inspector", "role");
   check(await evaluate(`document.querySelector(".choice .on").textContent`) === "role", "and its caption");
@@ -230,6 +244,16 @@ try {
   await click(`[data-hide-label="Person"]`);
   await new Promise((r) => setTimeout(r, 100));
   check(await pixels([1, 2, 3]) === 0, "a label can be hidden");
+  check(await evaluate(`window.personEye.isConnected && window.personEye.textContent === "show" &&
+    window.personEye.closest(".legend").classList.contains("off")`), "editing and hiding keep the same legend control");
+  const typeToggle = await evaluate(`(() => {
+    const eye = document.querySelector('[data-hide-type="KNOWS"]');
+    eye.click();
+    const hidden = eye.isConnected && eye.textContent === "show";
+    eye.click();
+    return hidden && eye.textContent === "hide" && window.personEye.textContent === "show";
+  })()`);
+  check(typeToggle, "relationship filters are independent of node filters");
   await click(`[data-hide-label="Person"]`);
 
   await focus("find");
@@ -274,8 +298,13 @@ try {
   await new Promise((r) => setTimeout(r, 100));
   before = (await data()).frames;
   await new Promise((r) => setTimeout(r, 300));
-  check((await data()).frames === before, "the layout can be paused");
+  check((await data()).frames === before && await text("pause") === "Resume layout", "the layout can be paused");
   await click("#pause");
+  check(await text("pause") === "Pause layout", "resuming restores the pause label");
+  await click("#pause");
+  check(await text("pause") === "Resume layout", "layout paused again before the next query");
+  d = await run("MATCH (a:A)-[:R]->(b:B) RETURN a, b");
+  check(d.nodes === "6000" && await text("pause") === "Pause layout", "a fresh query clears the previous pause state and label");
   await settled();
 
   section("Large force-directed layout");
@@ -286,7 +315,8 @@ try {
   // Zoom until the probe has its own hit target, testing both fast and crisp zoom modes.
   check((await text("zoom-mode")) === "Zoom: crisp", "zoom defaults to crisp mode");
   await click("#zoom-mode");
-  check((await text("zoom-mode")) === "Zoom: fast", "zoom switches to fast preview mode");
+  check(await evaluate(`document.querySelector("#zoom-mode").classList.contains("on") && localStorage.getItem("boxer.zoom") === "fast"`) &&
+    (await text("zoom-mode")) === "Zoom: fast", "zoom switches to fast preview mode");
   await perform([{ type: "wheel", id: "wheel", actions: Array(3).fill({ type: "scroll", x: Math.round(px), y: Math.round(py), deltaX: 0, deltaY: -200 }) }]);
   await plot(`d.zoom > ${+d.zoom * 5}`);
   // Wait for debounced crisp redraw after CSS zoom preview.
@@ -312,6 +342,10 @@ try {
   await run("MATCH (n:LeftSide) RETURN n LIMIT 2");
   await settled();
   check((await data()).nodes === "2", "a new query replaces the large graph cleanly");
+  const small = await data();
+  check(+signals > 0 && +effects > 0 && [d, small].every(result =>
+    result.signals === signals && result.effects === effects),
+    `Polder stays at ${signals} signals and ${effects} effects across small and large results`);
 } catch (e) {
   check(false, e.message);
 } finally {

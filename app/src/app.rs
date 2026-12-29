@@ -4,10 +4,11 @@ use crate::graph::{Graph, Pick};
 use crate::hit::Grid;
 use crate::host::{self, El};
 use crate::layout::Sim;
-use crate::panels::{Styles, Table};
+use crate::panels::{LegendRow, Styles, Table};
 use crate::render::Frame;
 use crate::scene::{Data, Drag, Start};
 use crate::syntax::Vocabulary;
+use crate::ui::{Query, Tab, Ui};
 use crate::wire::{self, count, thousands};
 use polder_runtime::{DomElement, DomHost};
 use std::cell::RefCell;
@@ -19,12 +20,8 @@ pub const EXPAND: usize = 200;
 /// Elements the app writes to directly.
 pub struct Out {
     pub main: El,
-    pub result: El,
     pub plot: El,
     pub canvas: El,
-    pub message: El,
-    pub summary: El,
-    pub timing: El,
     pub table: El,
     pub plan: El,
     pub inspector: El,
@@ -36,9 +33,7 @@ pub struct Out {
     pub query: El,
     pub paint: El,
     pub suggest: El,
-    pub pause: El,
     pub find: El,
-    pub zoom_mode: El,
 }
 
 pub struct App {
@@ -53,7 +48,7 @@ pub struct App {
     pub sim: Option<Sim>,
     pub rearrange_req: Option<host::Request>,
     pub layout_revision: u64,
-    pub paused: bool,
+    pub ui: Ui,
     /// None while nodes have moved since it was built.
     pub grid: Option<Grid>,
     /// Zoom and pan: canvas = model * k + (ox, oy).
@@ -72,14 +67,8 @@ pub struct App {
     pub last_render_ms: f64,
     /// Deadline to restore the complete picture after either wheel preview.
     pub zoom_until: Option<f64>,
-    /// True for fast CSS-transform preview while scrolling; false for crisp redraw on every wheel step.
-    pub fast_zoom: bool,
-
     pub styles: Styles,
-    /// The label whose style is being edited in the legend.
-    pub styling: Option<String>,
-    pub hidden_labels: HashSet<String>,
-    pub hidden_types: HashSet<String>,
+    pub legend_rows: Vec<LegendRow>,
     pub caption_pending: HashSet<i64>,
     pub find_hits: (String, Vec<i64>, usize),
     pub table: Table,
@@ -89,7 +78,7 @@ pub struct App {
     pub offers: (usize, Vec<String>, usize),
     /// Height of the editor in lines.
     pub lines: usize,
-    pub history: Vec<String>,
+    pub history_rows: HashMap<String, El>,
     /// Position in the history while stepping through it.
     pub step: Option<usize>,
 
@@ -100,7 +89,6 @@ pub struct App {
     pub queries: u32,
     /// When the current request started: until its answer arrives, until that is drawn, and until
     /// that is on screen.
-    started: Option<f64>,
     pub arrived: Option<f64>,
     drawn: Option<f64>,
     timing: String,
@@ -112,7 +100,9 @@ thread_local! {
 
 /// Runs `f` on the app, if there is one and it is not busy (an event during another's handling).
 pub fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
-    APP.with(|app| app.try_borrow_mut().ok()?.as_mut().map(f))
+    // Flush effects only after releasing App. Selection and legend effects
+    // need to borrow it again, including after XHR and raw pointer callbacks.
+    polder_runtime::batch(|| APP.with(|app| app.try_borrow_mut().ok()?.as_mut().map(f)))
 }
 
 pub fn start(app: App) {
@@ -156,7 +146,7 @@ fn counter(n: i64, camel: &str) -> String {
 }
 
 impl App {
-    pub fn new(dom: host::BrowserDom, out: Out, screen: host::Screen, styles: Styles, history: Vec<String>) -> App {
+    pub fn new(dom: host::BrowserDom, out: Out, screen: host::Screen, styles: Styles, ui: Ui) -> App {
         App {
             dom,
             out,
@@ -168,7 +158,7 @@ impl App {
             sim: None,
             rearrange_req: None,
             layout_revision: 0,
-            paused: false,
+            ui,
             grid: None,
             k: 1.0,
             ox: 0.0,
@@ -182,23 +172,19 @@ impl App {
             drawn_view: None,
             last_render_ms: 0.0,
             zoom_until: None,
-            fast_zoom: host::stored("boxer.zoom").as_deref() == Some("fast"),
             styles,
-            styling: None,
-            hidden_labels: HashSet::new(),
-            hidden_types: HashSet::new(),
+            legend_rows: Vec::new(),
             caption_pending: HashSet::new(),
             find_hits: Default::default(),
             table: Table::default(),
             known: Vocabulary::default(),
             offers: Default::default(),
             lines: 0,
-            history,
+            history_rows: HashMap::new(),
             step: None,
             page: 0,
             seq: 0,
             queries: 0,
-            started: None,
             arrived: None,
             drawn: None,
             timing: String::new(),
@@ -230,14 +216,13 @@ impl App {
     }
 
     /// graph, table or plan
-    pub fn show(&mut self, tab: &str) {
-        self.out.result.set_attr("data-tab", tab);
+    pub fn show(&mut self, tab: Tab) {
+        self.ui.tab.set(tab);
         self.request_frame();
     }
 
     pub fn message(&self, text: &str, error: bool) {
-        self.out.message.set_class(if error { "error" } else { "" });
-        self.out.message.set_text(text);
+        self.ui.message.set((text.to_owned(), error));
     }
 
     /// Runs what is in the editor.
@@ -262,14 +247,10 @@ impl App {
         }
     }
 
-    fn set_running(&self, on: bool) {
-        self.out.main.set_attr("data-running", if on { "on" } else { "off" });
-    }
-
     /// `around`: the node whose neighbours are asked for; they join the graph on screen. False if
     /// another statement is still running: the page runs one at a time.
     pub fn send(&mut self, query: &str, params: wire::Props, connect: bool, around: Option<i64>) -> bool {
-        if self.started.is_some() {
+        if self.ui.query.with_untracked(Query::started).is_some() {
             self.message("The previous statement is still running. Wait for it, or press Stop.", true);
             return false;
         }
@@ -279,11 +260,9 @@ impl App {
         self.report("ready", 0);
         self.report("error", "");
         self.message("", false);
-        self.out.summary.set_text("Running …");
-        self.set_running(true);
         let run = self.run_name();
         let body = serde_json::json!({ "query": query, "params": params, "connect": connect, "compact": true, "binary": true, "run": run }).to_string();
-        self.started = Some(host::now());
+        self.ui.query.set(Query::Running(host::now()));
         host::post_binary("/api/cypher", &body, move |r| {
             let changed = with_app(|a| a.seq == seq && a.received_binary(r, around)).unwrap_or(false);
             if changed {
@@ -299,8 +278,12 @@ impl App {
 
     /// Asks the server to stop the running statement. Its answer then says so.
     pub fn stop(&self) {
-        if self.started.is_some() {
-            self.out.summary.set_text("Stopping …");
+        let running = self.ui.query.with_untracked(|q| match q {
+            Query::Running(t) => Some(*t),
+            _ => None,
+        });
+        if let Some(start) = running {
+            self.ui.query.set(Query::Stopping(start));
             host::post("/api/stop", &serde_json::json!({ "run": self.run_name() }).to_string(), |_| {});
         }
     }
@@ -308,15 +291,14 @@ impl App {
     fn fail(&mut self, text: &str) {
         self.message(text, true);
         let kept = if self.queries > 0 { "The previous result is still shown." } else { "" };
-        self.out.summary.set_text(kept);
+        self.ui.query.set(Query::Finished(vec![kept.into()]));
         self.report("error", text);
         self.report("ready", 1);
     }
 
     /// Shows a binary (`BXG1`) or JSON answer; true if the statement changed the database.
     fn received_binary(&mut self, r: host::BinaryResponse, around: Option<i64>) -> bool {
-        let Some(start) = self.started.take() else { return false };
-        self.set_running(false);
+        let Some(start) = self.ui.query.with_untracked(Query::started) else { return false };
         let request = r.loaded_at - start;
         if r.status != 200 {
             let body_text = r.body.as_ref().map(host::BinaryBody::to_string_lossy).unwrap_or_default();
@@ -379,9 +361,9 @@ impl App {
             self.zoom_until = None;
             self.drawn_view = None;
             self.out.canvas.set_attr("style", "");
-            self.show(if plan { "plan" } else if !answer.graph.is_empty() { "graph" } else { "table" });
+            self.show(if plan { Tab::Plan } else if !answer.graph.is_empty() { Tab::Graph } else { Tab::Table });
             self.follow = true;
-            self.paused = false;
+            self.ui.paused.set(false);
         }
         let from = around.and_then(|id| self.data.lookup(id));
         self.data.merge(answer.graph);
@@ -450,7 +432,7 @@ impl App {
         } else if a.stats.is_empty() && a.plan.is_none() {
             parts.push("Done, nothing changed".to_string());
         }
-        self.out.summary.set_text(&parts.join(" · "));
+        self.ui.query.set(Query::Finished(parts));
         let mut notes = a.notes.clone();
         if around.is_some() && a.row_count >= EXPAND {
             notes.push(format!("Only the first {EXPAND} relationships were loaded. A query of your own can get more."));
@@ -497,15 +479,19 @@ impl App {
         if let Some(start) = self.drawn.take() {
             let visible = host::now() - start;
             self.report("visible-ms", visible);
+            let bindings = polder_runtime::telemetry();
+            self.report("signals", bindings.active_signals);
+            self.report("effects", bindings.active_effects);
             self.report("ready", 1);
-            self.out.timing.set_text(&format!("{visible:.0} ms until visible ({})", self.timing));
+            self.ui.timing.set(format!("{visible:.0} ms until visible ({})", self.timing));
         }
-        if self.arrived.is_none() && !self.paused {
+        let paused = self.ui.paused.get_untracked();
+        if self.arrived.is_none() && !paused {
             self.layout_frame();
         }
         let panning = matches!(self.drag, Some(Drag::Pan { moved: true, .. }));
         let zooming = panning || self.zoom_until.is_some_and(|until| host::now() < until);
-        if !panning && (!zooming || !self.fast_zoom) {
+        if !panning && (!zooming || !self.ui.fast_zoom.get_untracked()) {
             if !zooming && self.zoom_until.take().is_some() {
                 self.dirty = true;
             }
@@ -523,7 +509,7 @@ impl App {
             }
             self.drawn = Some(start);
         }
-        if zooming || self.sim.is_some() && !self.paused || self.drawn.is_some() {
+        if zooming || self.sim.is_some() && !paused || self.drawn.is_some() {
             self.schedule();
         }
     }

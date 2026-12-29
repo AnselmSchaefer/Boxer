@@ -141,7 +141,7 @@ impl App {
     /// Ctrl+Up goes to older statements, Ctrl+Down back to newer ones.
     fn step_history(&mut self, by: isize) -> bool {
         let next = self.step.map_or(-1, |s| s as isize) + by;
-        if let Some(q) = usize::try_from(next).ok().and_then(|i| self.history.get(i)).cloned() {
+        if let Some(q) = usize::try_from(next).ok().and_then(|i| self.ui.history.with_untracked(|h| h.get(i).cloned())) {
             self.edit(&q);
             self.step = Some(next as usize);
         }
@@ -150,31 +150,43 @@ impl App {
 
     pub fn remember(&mut self, query: &str) {
         self.step = None;
-        self.history.retain(|q| q != query);
-        self.history.insert(0, query.to_string());
-        self.history.truncate(HISTORY_LEN);
+        self.ui.history.update(|history| {
+            history.retain(|q| q != query);
+            history.insert(0, query.to_string());
+            history.truncate(HISTORY_LEN);
+        });
         self.save_history();
     }
 
     pub fn clear_history(&mut self) {
-        self.history.clear();
+        self.step = None;
+        self.ui.history.set(Vec::new());
         self.save_history();
     }
 
     fn save_history(&self) {
-        host::store(HISTORY, &serde_json::json!(self.history).to_string());
-        self.fill_history();
+        let json = self.ui.history.with_untracked(|history| serde_json::json!(history).to_string());
+        host::store(HISTORY, &json);
     }
 
-    pub fn fill_history(&self) {
+    /// The query itself is the key. Reuse its button when it moves to the front.
+    pub fn update_history(&mut self) {
+        let mut previous = std::mem::take(&mut self.history_rows);
         self.out.history.0.replace_children();
-        for q in &self.history {
-            let one_line = q.split_whitespace().collect::<Vec<_>>().join(" ");
-            let b = self.button("past", &one_line, "data-edit", q);
-            b.set_attr("title", q);
-            self.out.history.append_child(&b);
-        }
-        if self.history.is_empty() {
+        let queries = self.ui.history;
+        queries.with(|history| {
+            for q in history {
+                let b = previous.remove(q).unwrap_or_else(|| {
+                    let one_line = q.split_whitespace().collect::<Vec<_>>().join(" ");
+                    let b = self.button("past", &one_line, "data-edit", q);
+                    b.set_attr("title", q);
+                    b
+                });
+                self.out.history.append_child(&b);
+                self.history_rows.insert(q.clone(), b);
+            }
+        });
+        if self.history_rows.is_empty() {
             self.out.history.append_child(&self.el("p", "muted", "none yet"));
         } else {
             self.out.history.append_child(&self.button("link", "Clear history", "data-clear", ""));

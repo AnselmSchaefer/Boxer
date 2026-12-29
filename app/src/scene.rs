@@ -7,6 +7,7 @@ use crate::host;
 use crate::layout::Sim;
 use crate::panels::Styles;
 use crate::render::Frame;
+use crate::ui::Tab;
 use crate::wire;
 use polder_runtime::DomElement;
 use serde_json::value::RawValue;
@@ -587,7 +588,7 @@ impl App {
     }
 
     fn set_sim(&mut self, sim: Option<Sim>) {
-        self.out.result.set_attr("data-moving", if sim.is_some() { "on" } else { "off" });
+        self.ui.moving.set(sim.is_some());
         self.sim = sim;
     }
 
@@ -598,9 +599,12 @@ impl App {
 
     pub fn apply_hidden(&mut self) {
         self.zoom_until = None;
-        let hidden: Vec<bool> = self.data.kinds.iter().map(|k| self.hidden_labels.contains(k)).collect();
-        let hidden_types: Vec<bool> = self.data.rel_types.iter().map(|t| self.hidden_types.contains(t)).collect();
-        let (data, has_hidden_types) = (&self.data, !self.hidden_types.is_empty());
+        let data = &self.data;
+        let (hidden, hidden_types, has_hidden_types) = self.ui.hidden.with_untracked(|h| {
+            let labels: Vec<bool> = data.kinds.iter().map(|k| h.labels.contains(k)).collect();
+            let types: Vec<bool> = data.rel_types.iter().map(|t| h.types.contains(t)).collect();
+            (labels, types, !h.types.is_empty())
+        });
         self.g.hide(|i| hidden[data.kind[i] as usize], |e| has_hidden_types && hidden_types[data.rel_type[e] as usize]);
         self.grid = None;
         self.request_frame();
@@ -619,8 +623,7 @@ impl App {
     }
 
     pub fn toggle_pause(&mut self) {
-        self.paused = !self.paused;
-        self.out.pause.set_text(if self.paused { "Resume layout" } else { "Pause layout" });
+        self.ui.paused.update(|paused| *paused = !*paused);
         self.schedule();
     }
 
@@ -634,7 +637,7 @@ impl App {
     /// Lays everything out anew, pinned nodes included.
     pub fn rearrange(&mut self) {
         self.zoom_until = None;
-        if self.paused {
+        if self.ui.paused.get_untracked() {
             self.toggle_pause();
         }
         if large_graph(self.g.n, self.g.src.len()) {
@@ -669,10 +672,10 @@ impl App {
             self.rearrange_req = Some(req);
             return;
         }
-        let selected = self.g.selected;
+        let selected = self.ui.selection.get_untracked();
         self.follow = true;
         self.rebuild(Start::Fresh);
-        self.g.select(selected);
+        self.inspect(selected);
     }
 
     pub fn unpin(&mut self, node: usize) {
@@ -760,7 +763,7 @@ impl App {
     pub fn draw(&mut self) {
         self.resize();
         let t = host::now();
-        let moving = !self.fast_zoom && self.zoom_until.is_some();
+        let moving = !self.ui.fast_zoom.get_untracked() && self.zoom_until.is_some();
         // Prepare the spatial index with the settled picture. Avoid rebuilding
         // during each drag event while the node is still moving.
         if large_graph(self.g.n, self.g.src.len()) && !matches!(self.drag, Some(Drag::Node { moved: true, .. })) {
@@ -941,7 +944,7 @@ impl App {
                     if !large {
                         self.warm().hold(node, x, y);
                     }
-                    if self.paused || large {
+                    if self.ui.paused.get_untracked() || large {
                         // Only this node moves.
                         (self.g.x[node], self.g.y[node]) = (x, y);
                         self.g.refresh_ends();
@@ -1014,15 +1017,10 @@ impl App {
         self.zoom(self.frame.w as f64 / 2.0, self.frame.h as f64 / 2.0, by);
     }
 
-    pub fn sync_zoom_mode(&self) {
-        self.out.zoom_mode.set_text(if self.fast_zoom { "Zoom: fast" } else { "Zoom: crisp" });
-        self.out.zoom_mode.set_class(if self.fast_zoom { "on" } else { "" });
-    }
-
     pub fn toggle_zoom_mode(&mut self) {
-        self.fast_zoom = !self.fast_zoom;
-        host::store("boxer.zoom", if self.fast_zoom { "fast" } else { "crisp" });
-        self.sync_zoom_mode();
+        let fast = !self.ui.fast_zoom.get_untracked();
+        self.ui.fast_zoom.set(fast);
+        host::store("boxer.zoom", if fast { "fast" } else { "crisp" });
         if self.zoom_until.take().is_some() {
             self.request_frame();
         }
@@ -1035,13 +1033,14 @@ impl App {
         self.k = k;
         self.follow = false;
         self.report("zoom", self.k / self.scale);
-        let preview = if self.fast_zoom {
+        let fast = self.ui.fast_zoom.get_untracked();
+        let preview = if fast {
             self.last_render_ms > 25.0 && self.drawn_view.is_some()
         } else {
             large_graph(self.g.n, self.g.src.len())
         };
         if preview {
-            if self.fast_zoom {
+            if fast {
                 self.preview_transform(self.k, self.ox, self.oy);
             }
             self.zoom_until = Some(host::now() + 140.0);
@@ -1114,7 +1113,7 @@ impl App {
         match self.data.find(&text, from, |i| self.g.class[i] & HIDDEN == 0) {
             Some(i) => {
                 self.out.find.set_class("");
-                self.show("graph");
+                self.show(Tab::Graph);
                 self.center(i);
                 self.inspect(Some(Pick::Node(i)));
             }
@@ -1133,7 +1132,7 @@ impl App {
                 {
                     self.find_hits.2 = (pos + 1) % len;
                     self.out.find.set_class("");
-                    self.show("graph");
+                    self.show(Tab::Graph);
                     self.center(idx as usize);
                     self.inspect(Some(Pick::Node(idx as usize)));
                     return;
